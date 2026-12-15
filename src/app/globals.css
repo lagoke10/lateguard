@@ -1,0 +1,26 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import "@solana/wallet-adapter-react-ui/styles.css";
+
+body {
+  background-color: #F8FAFC;
+  color: #0F172A;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.wallet-adapter-button-trigger {
+  background-color: #0F172A !important;
+  color: #FFFFFF !important;
+  border-radius: 8px !important;
+  height: 38px !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  padding: 0 16px !important;
+}
+
+.wallet-adapter-button-trigger:hover {
+  background-color: #1E293B !important;
+}
