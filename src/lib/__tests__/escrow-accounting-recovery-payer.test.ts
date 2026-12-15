@@ -20,6 +20,8 @@ import {
   createInvoice,
   getConfirmedLedgerBaseUnits,
   getInvoice,
+  listInvoicesFromCloud,
+  loadInvoiceFromCloud,
   lockGoodFaithDeposit,
   recordClientAcceptance,
   resolveAuthorizedPayers,
@@ -28,6 +30,7 @@ import {
   toggleDispute,
   type StoredInvoice,
 } from "../store";
+import { evaluateInvoiceLateFeeRelease } from "../auto-release-worker";
 import { POST as blinkPayPost, GET as blinkPayGet } from "../../app/api/actions/pay/[id]/route";
 import { POST as invoiceActionPost } from "../../app/api/invoices/[id]/route";
 import { createSessionCookieValue, SESSION_COOKIE_NAME } from "../wallet-auth";
@@ -793,6 +796,85 @@ describe("Issue 2 — Recoverable Refunds & Payouts (Offline Mocked Storage & Ch
     expect(setRes[0].status).toBe("confirmed");
     expect(settleEnv.getStored().status).toBe("settled");
   });
+
+  it("recovers settlement_pending_escrow in the worker even when escrow balance read failed before any payout record existed", async () => {
+    const stuckInv = makeSyntheticInvoice({
+      status: "settlement_pending_escrow",
+      payoutLedger: [], // No payout record created yet because balance read failed during settle!
+    });
+    const env = makeInMemoryPayoutEnv(stuckInv);
+
+    let broadcastCount = 0;
+    const settlementChain: PayoutChainAdapter = {
+      buildAndSign: async () => ({
+        txSig: "H".repeat(64),
+        serializedTx: new Uint8Array([8]),
+        blockhash: "BH_RECOVER",
+        lastValidBlockHeight: 9000,
+        amountBaseUnits: 50_000_000,
+        amountUsdc: 50,
+        destinationWallet: stuckInv.freelancerWallet,
+      }),
+      broadcast: async () => {
+        broadcastCount += 1;
+        return "H".repeat(64);
+      },
+      confirm: async () => ({ status: "confirmed" }),
+    };
+
+    // Tick 1: balance read still fails -> invoice stays settlement_pending_escrow, 0 broadcasts
+    await expect(
+      evaluateInvoiceLateFeeRelease(env.getStored(), {
+        storage: env.storage,
+        getBalances: async () => {
+          throw new Error("RPC balance read unavailable");
+        },
+        settlementChain,
+      })
+    ).rejects.toThrow("RPC balance read unavailable");
+    expect(broadcastCount).toBe(0);
+    expect(env.getStored().status).toBe("settlement_pending_escrow");
+
+    // Tick 2: RPC recovers -> worker picks up settlement_pending_escrow, executes payout, finalizes to settled
+    const res = await evaluateInvoiceLateFeeRelease(env.getStored(), {
+      storage: env.storage,
+      getBalances: async () => ({ usdc: 50, sol: 0.01 }),
+      settlementChain,
+    });
+    expect(res.actionTaken).toBe("released_onchain");
+    expect(broadcastCount).toBe(1);
+    expect(env.getStored().status).toBe("settled");
+    expect(env.getStored().payoutLedger?.filter((p) => p.status === "confirmed").length).toBe(1);
+  });
+
+  it("fails closed in production storage when Redis is absent instead of falling back to memory/disk", async () => {
+    const inv = makeSyntheticInvoice();
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevVitest = process.env.VITEST;
+    const prevUrl = process.env.UPSTASH_REDIS_REST_URL;
+    const prevToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+    const prevKvUrl = process.env.KV_REST_API_URL;
+    const prevKvToken = process.env.KV_REST_API_TOKEN;
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+      delete process.env.VITEST;
+      delete process.env.UPSTASH_REDIS_REST_URL;
+      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      delete process.env.KV_REST_API_URL;
+      delete process.env.KV_REST_API_TOKEN;
+
+      await expect(saveInvoiceToCloud(inv)).rejects.toThrow(/DURABLE_STORAGE_REQUIRED/);
+      await expect(loadInvoiceFromCloud(inv.id)).rejects.toThrow(/DURABLE_STORAGE_REQUIRED/);
+      await expect(listInvoicesFromCloud()).rejects.toThrow(/DURABLE_STORAGE_REQUIRED/);
+    } finally {
+      (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+      if (prevVitest !== undefined) process.env.VITEST = prevVitest;
+      if (prevUrl !== undefined) process.env.UPSTASH_REDIS_REST_URL = prevUrl;
+      if (prevToken !== undefined) process.env.UPSTASH_REDIS_REST_TOKEN = prevToken;
+      if (prevKvUrl !== undefined) process.env.KV_REST_API_URL = prevKvUrl;
+      if (prevKvToken !== undefined) process.env.KV_REST_API_TOKEN = prevKvToken;
+    }
+  });
 });
 
 describe("Issue 3 — Authorized Payer Binding, Immutable Refund Destination & Legacy Fail-Closed", () => {
@@ -880,7 +962,89 @@ describe("Issue 3 — Authorized Payer Binding, Immutable Refund Destination & L
       }),
     });
     expect(spoofedAuthority.ok).toBe(false);
-    if (!spoofedAuthority.ok) expect(spoofedAuthority.error).toMatch(/unauthorized payer/i);
+    if (!spoofedAuthority.ok) expect(spoofedAuthority.error).toContain("PAYER_NOT_AUTHORIZED");
+
+    // 5. Rejects split/decoy transfer where authorized payer sends 1 base unit elsewhere
+    //    while an unauthorized attacker funds the actual $950 USDC transfer to the recipient!
+    const clientAta = Keypair.generate().publicKey.toBase58();
+    const attackerAta = Keypair.generate().publicKey.toBase58();
+    const decoyDestAta = Keypair.generate().publicKey.toBase58();
+    const recipientAta = Keypair.generate().publicKey.toBase58();
+    const decoySplitRes = await verifyOnChainUsdcPayment({
+      txSig,
+      invoiceId,
+      expectedRecipientWallet: freelancer,
+      expectedMinBaseUnits: BigInt(950_000_000),
+      authorizedPayers: new Set([acceptedClient]),
+      connection: {
+        getParsedTransaction: async () => ({
+          meta: {
+            err: null,
+            preTokenBalances: [
+              { accountIndex: 1, owner: acceptedClient, mint: USDC_MINT, uiTokenAmount: { amount: "1000" } },
+              { accountIndex: 2, owner: attacker, mint: USDC_MINT, uiTokenAmount: { amount: "950000000" } },
+              { accountIndex: 3, owner: attacker, mint: USDC_MINT, uiTokenAmount: { amount: "0" } },
+              { accountIndex: 4, owner: freelancer, mint: USDC_MINT, uiTokenAmount: { amount: "0" } },
+            ],
+            postTokenBalances: [
+              { accountIndex: 1, owner: acceptedClient, mint: USDC_MINT, uiTokenAmount: { amount: "999" } },
+              { accountIndex: 2, owner: attacker, mint: USDC_MINT, uiTokenAmount: { amount: "0" } },
+              { accountIndex: 3, owner: attacker, mint: USDC_MINT, uiTokenAmount: { amount: "1" } },
+              { accountIndex: 4, owner: freelancer, mint: USDC_MINT, uiTokenAmount: { amount: "950000000" } },
+            ],
+            logMessages: [`Program log: Memo: "${memo}"`],
+          },
+          transaction: {
+            message: {
+              accountKeys: [
+                { pubkey: acceptedClient, signer: true },
+                { pubkey: clientAta, signer: false },
+                { pubkey: attackerAta, signer: false },
+                { pubkey: decoyDestAta, signer: false },
+                { pubkey: recipientAta, signer: false },
+              ],
+              instructions: [
+                // Decoy 1-unit transfer by authorized client to attacker (NOT recipient!)
+                {
+                  program: "spl-token",
+                  parsed: {
+                    type: "transferChecked",
+                    info: {
+                      authority: acceptedClient,
+                      source: clientAta,
+                      destination: decoyDestAta,
+                      mint: USDC_MINT,
+                      tokenAmount: { amount: "1" },
+                    },
+                  },
+                },
+                // Unauthorized $950 transfer by attacker to recipient!
+                {
+                  program: "spl-token",
+                  parsed: {
+                    type: "transferChecked",
+                    info: {
+                      authority: attacker,
+                      source: attackerAta,
+                      destination: recipientAta,
+                      mint: USDC_MINT,
+                      tokenAmount: { amount: "950000000" },
+                    },
+                  },
+                },
+                {
+                  program: "spl-memo",
+                  programId: SOL_MEMO_PROGRAM_ID,
+                  parsed: memo,
+                },
+              ],
+            },
+          },
+        }),
+      },
+    });
+    expect(decoySplitRes.ok).toBe(false);
+    if (!decoySplitRes.ok) expect(decoySplitRes.error).toContain("PAYER_NOT_AUTHORIZED");
   });
 
   it("binds verified funding receipt immutably to refund destination and prevents later updates/settlements from overwriting it", async () => {

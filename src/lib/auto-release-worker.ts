@@ -2,6 +2,8 @@ import { fetchFiatAndTokenPrices } from "./coingecko";
 import {
   broadcastSignedEscrowTx,
   buildSignedLateFeeUsdcTx,
+  buildSignedRefundTx,
+  buildSignedSettlementReleaseTx,
   confirmSubmittedEscrowTx,
   getEscrowBalancesStrict,
 } from "./escrow-vault";
@@ -9,16 +11,31 @@ import { computeInvoiceValuation } from "./late-fee";
 import {
   executeRecoverableEscrowPayout,
   reconcilePendingPayoutsForInvoice,
+  type PayoutChainAdapter,
+  type PayoutStorageAdapter,
 } from "./payout-service";
 import {
+  cancelInvoiceAndRecordRefund,
   getConfirmedLedgerBaseUnits,
   isDisputePauseActive,
   listInvoicesFromCloud,
   recordLateFeeRelease,
+  saveInvoiceToCloud,
   type StoredInvoice,
 } from "./store";
 
-export async function evaluateInvoiceLateFeeRelease(inv: StoredInvoice): Promise<{
+export interface WorkerEvaluationDeps {
+  storage?: PayoutStorageAdapter;
+  getBalances?: (escrowPubkey: string) => Promise<{ usdc: number; sol: number }>;
+  settlementChain?: PayoutChainAdapter;
+  refundChain?: PayoutChainAdapter;
+  confirm?: PayoutChainAdapter["confirm"];
+}
+
+export async function evaluateInvoiceLateFeeRelease(
+  inv: StoredInvoice,
+  deps?: WorkerEvaluationDeps
+): Promise<{
   actionTaken:
     | "released_onchain"
     | "recorded_delay"
@@ -31,8 +48,14 @@ export async function evaluateInvoiceLateFeeRelease(inv: StoredInvoice): Promise
   releasedUsdc?: number;
   message: string;
 }> {
-  // Always reconcile any pending/unresolved payout (refund, settlement release, or late-fee) first!
-  const reconciled = await reconcilePendingPayoutsForInvoice({ invoice: inv });
+  const getBalances = deps?.getBalances ?? getEscrowBalancesStrict;
+
+  // 1. Always reconcile any existing pending/unresolved payout (refund, settlement release, or late-fee) first!
+  const reconciled = await reconcilePendingPayoutsForInvoice({
+    invoice: inv,
+    storage: deps?.storage,
+    confirm: deps?.confirm,
+  });
   const pendingOrApplied = reconciled.find(
     (r) => r.status === "outcome_unknown" || r.status === "confirmed" || r.status === "locked"
   );
@@ -42,6 +65,106 @@ export async function evaluateInvoiceLateFeeRelease(inv: StoredInvoice): Promise
       txSig: pendingOrApplied.txSig,
       releasedUsdc: pendingOrApplied.attempt?.amountUsdc,
       message: pendingOrApplied.message,
+    };
+  }
+
+  // 2. Recover invoices stuck in settlement_pending_escrow when no payout record existed yet
+  //    (e.g. escrow balance read failed during settlement before a PayoutAttempt could be persisted).
+  if (inv.status === "settlement_pending_escrow") {
+    const balances = await getBalances(inv.escrowVault.publicKey);
+    if (balances.usdc <= 0 && balances.sol <= 0.001) {
+      const fresh = (await (deps?.storage ? deps.storage.loadInvoice(inv.id) : Promise.resolve(inv))) ?? inv;
+      fresh.status = "settled";
+      fresh.settledAtIso = fresh.settledAtIso ?? new Date().toISOString();
+      if (deps?.storage) {
+        await deps.storage.saveInvoice(fresh);
+      } else {
+        await saveInvoiceToCloud(fresh);
+      }
+      return {
+        actionTaken: "released_onchain",
+        message: "Escrow balance is already 0 — finalized settlement_pending_escrow to settled.",
+      };
+    }
+
+    const res = await executeRecoverableEscrowPayout({
+      invoiceId: inv.id,
+      operationId: `settle-escrow:${inv.id}`,
+      kind: "settlement_escrow_release",
+      storage: deps?.storage,
+      chain: deps?.settlementChain ?? {
+        buildAndSign: (freshInv) =>
+          buildSignedSettlementReleaseTx({
+            vault: freshInv.escrowVault,
+            freelancerWallet: freshInv.freelancerWallet,
+            invoiceId: freshInv.id,
+          }),
+        broadcast: broadcastSignedEscrowTx,
+        confirm: (p) =>
+          confirmSubmittedEscrowTx({
+            txSig: p.txSig,
+            lastValidBlockHeight: p.lastValidBlockHeight,
+          }),
+      },
+    });
+    return {
+      actionTaken: res.status === "confirmed" || res.status === "already_applied" ? "released_onchain" : "locked",
+      txSig: res.txSig,
+      releasedUsdc: res.attempt?.amountUsdc,
+      message: res.message,
+    };
+  }
+
+  // 3. Recover invoices stuck in refund_pending when no payout record existed yet
+  if (inv.status === "refund_pending") {
+    if (!inv.verifiedFundingWallet || inv.verifiedFundingWallet.length < 32) {
+      return {
+        actionTaken: "locked",
+        message:
+          "REFUND_BINDING_MISSING: Invoice is in refund_pending without a verified funding wallet; manual recovery required.",
+      };
+    }
+    const balances = await getBalances(inv.escrowVault.publicKey);
+    if (balances.usdc <= 0 && balances.sol <= 0.001) {
+      if (deps?.storage) {
+        const fresh = (await deps.storage.loadInvoice(inv.id)) ?? inv;
+        fresh.status = "cancelled";
+        fresh.cancelledAtIso = fresh.cancelledAtIso ?? new Date().toISOString();
+        await deps.storage.saveInvoice(fresh);
+      } else {
+        await cancelInvoiceAndRecordRefund(inv.id);
+      }
+      return {
+        actionTaken: "released_onchain",
+        message: "Escrow balance is already 0 — finalized refund_pending to cancelled.",
+      };
+    }
+
+    const res = await executeRecoverableEscrowPayout({
+      invoiceId: inv.id,
+      operationId: `cancel-refund:${inv.id}`,
+      kind: "cancel_refund",
+      storage: deps?.storage,
+      chain: deps?.refundChain ?? {
+        buildAndSign: (freshInv) =>
+          buildSignedRefundTx({
+            vault: freshInv.escrowVault,
+            clientWallet: freshInv.verifiedFundingWallet!,
+            invoiceId: freshInv.id,
+          }),
+        broadcast: broadcastSignedEscrowTx,
+        confirm: (p) =>
+          confirmSubmittedEscrowTx({
+            txSig: p.txSig,
+            lastValidBlockHeight: p.lastValidBlockHeight,
+          }),
+      },
+    });
+    return {
+      actionTaken: res.status === "confirmed" || res.status === "already_applied" ? "released_onchain" : "locked",
+      txSig: res.txSig,
+      releasedUsdc: res.attempt?.amountUsdc,
+      message: res.message,
     };
   }
 

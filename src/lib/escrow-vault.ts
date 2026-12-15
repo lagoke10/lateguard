@@ -164,6 +164,14 @@ export interface RpcVerifyConnectionLike {
         mint: string;
         uiTokenAmount: { amount: string };
       }> | null;
+      innerInstructions?: Array<{
+        instructions: Array<{
+          program?: string;
+          programId?: { toBase58(): string } | string;
+          parsed?: unknown;
+          data?: string;
+        }>;
+      }> | null;
       logMessages?: string[] | null;
     } | null;
     transaction: {
@@ -245,9 +253,35 @@ export async function verifyOnChainUsdcPayment(params: {
     const preBalances = tx.meta.preTokenBalances ?? [];
     const postBalances = tx.meta.postTokenBalances ?? [];
 
-    let transferAuthority = "";
-    let transferSourceOwner = "";
-    for (const ix of tx.transaction.message.instructions ?? []) {
+    // Build authoritative token-account -> { owner, mint } lookup from pre & post token balances
+    const tokenAccountMeta = new Map<string, { owner: string; mint: string }>();
+    for (const b of [...preBalances, ...postBalances]) {
+      if (typeof b.accountIndex === "number" && keyStrings[b.accountIndex] && b.owner) {
+        tokenAccountMeta.set(keyStrings[b.accountIndex], {
+          owner: b.owner,
+          mint: b.mint,
+        });
+      }
+    }
+
+    const allowedPayers: ReadonlySet<string> | null = params.authorizedPayers
+      ? params.authorizedPayers
+      : params.expectedPayerWallet
+        ? new Set([params.expectedPayerWallet])
+        : null;
+
+    // Collect top-level + inner instructions so we bind the exact SPL USDC transfer(s)
+    // that credited expectedRecipientWallet directly to an authorized payer's authority & source account.
+    const allInstructions = [
+      ...(tx.transaction.message.instructions ?? []),
+      ...(tx.meta.innerInstructions ?? []).flatMap((group) => group.instructions ?? []),
+    ];
+
+    let authorizedToRecipientBaseUnits = BigInt(0);
+    let verifiedPayerWallet = "";
+    let unauthorizedRecipientTransferAuthority = "";
+
+    for (const ix of allInstructions) {
       const parsed = ix.parsed as
         | {
             type?: string;
@@ -255,68 +289,76 @@ export async function verifyOnChainUsdcPayment(params: {
               authority?: string;
               multisigAuthority?: string;
               source?: string;
+              destination?: string;
               mint?: string;
+              amount?: string;
+              tokenAmount?: { amount?: string };
             };
           }
         | undefined;
+      const pid =
+        typeof ix.programId === "string" ? ix.programId : ix.programId?.toBase58?.() ?? "";
       if (
-        (ix.program === "spl-token" ||
-          (typeof ix.programId === "string"
-            ? ix.programId
-            : ix.programId?.toBase58?.()) === TOKEN_PROGRAM_ID.toBase58()) &&
+        (ix.program === "spl-token" || pid === TOKEN_PROGRAM_ID.toBase58()) &&
         (parsed?.type === "transfer" || parsed?.type === "transferChecked") &&
         parsed.info
       ) {
-        if (parsed.info.mint && parsed.info.mint !== USDC_MINT) continue;
-        transferAuthority = parsed.info.authority || parsed.info.multisigAuthority || "";
-        if (parsed.info.source) {
-          const srcIdx = keyStrings.indexOf(parsed.info.source);
-          const preSrc =
-            srcIdx >= 0
-              ? preBalances.find((b) => b.accountIndex === srcIdx && b.mint === USDC_MINT)
-              : undefined;
-          if (preSrc?.owner) transferSourceOwner = preSrc.owner;
+        const srcMeta = parsed.info.source ? tokenAccountMeta.get(parsed.info.source) : undefined;
+        const dstMeta = parsed.info.destination
+          ? tokenAccountMeta.get(parsed.info.destination)
+          : undefined;
+
+        const mint = parsed.info.mint || dstMeta?.mint || srcMeta?.mint || "";
+        if (mint !== USDC_MINT) continue;
+
+        // Only credit transfers whose destination token account is owned by expectedRecipientWallet
+        if (!dstMeta || dstMeta.owner !== params.expectedRecipientWallet) continue;
+
+        const rawAmt = parsed.info.tokenAmount?.amount ?? parsed.info.amount ?? "0";
+        let amt = BigInt(0);
+        try {
+          amt = BigInt(rawAmt);
+        } catch {
+          amt = BigInt(0);
         }
-        if (transferAuthority) break;
+        if (amt <= BigInt(0)) continue;
+
+        const authority = parsed.info.authority || parsed.info.multisigAuthority || "";
+        const sourceOwner = srcMeta?.owner || "";
+
+        const payerIsAuthorized =
+          !allowedPayers ||
+          (Boolean(authority) &&
+            allowedPayers.has(authority) &&
+            (!sourceOwner || allowedPayers.has(sourceOwner)));
+
+        if (payerIsAuthorized) {
+          authorizedToRecipientBaseUnits += amt;
+          if (!verifiedPayerWallet) {
+            verifiedPayerWallet = sourceOwner || authority || feePayerWallet;
+          }
+        } else {
+          unauthorizedRecipientTransferAuthority = authority || sourceOwner || feePayerWallet;
+        }
       }
     }
 
-    // Also identify any USDC balance sender (negative delta owner) if parsed instruction wasn't present
-    let usdcSenderOwner = transferSourceOwner;
-    if (!usdcSenderOwner) {
-      for (const pre of preBalances) {
-        if (pre.mint !== USDC_MINT || !pre.owner) continue;
-        const post = postBalances.find(
-          (p) => p.mint === USDC_MINT && p.owner === pre.owner
-        );
-        const preAmt = BigInt(pre.uiTokenAmount?.amount || "0");
-        const postAmt = BigInt(post?.uiTokenAmount?.amount || "0");
-        if (postAmt < preAmt) {
-          usdcSenderOwner = pre.owner;
-          break;
-        }
-      }
-    }
-
-    const effectivePayer = transferAuthority || usdcSenderOwner || feePayerWallet;
-    if (!effectivePayer) {
-      return { ok: false, error: "Could not determine transaction payer from on-chain data." };
-    }
-
-    if (params.authorizedPayers) {
-      const authorityOk = params.authorizedPayers.has(effectivePayer);
-      const sourceOk = !usdcSenderOwner || params.authorizedPayers.has(usdcSenderOwner);
-      if (!authorityOk || !sourceOk) {
+    if (authorizedToRecipientBaseUnits < params.expectedMinBaseUnits) {
+      if (unauthorizedRecipientTransferAuthority) {
         return {
           ok: false,
-          error: `Unauthorized payer: transfer authority (${effectivePayer.slice(0, 8)}...) is not an accepted client or authorized third-party payer for this invoice.`,
+          error: `PAYER_NOT_AUTHORIZED: Unauthorized payer (${unauthorizedRecipientTransferAuthority.slice(0, 8)}...) funded the USDC transfer to recipient (${params.expectedRecipientWallet.slice(0, 8)}...).`,
         };
       }
-    } else if (params.expectedPayerWallet && effectivePayer !== params.expectedPayerWallet) {
       return {
         ok: false,
-        error: `Transaction payer (${effectivePayer.slice(0, 8)}...) does not match authorized wallet.`,
+        error: `PAYER_TRANSFER_MISMATCH: Authorized payer directly transferred ${(Number(authorizedToRecipientBaseUnits) / 1_000_000).toFixed(2)} USDC to recipient, below required ${(Number(params.expectedMinBaseUnits) / 1_000_000).toFixed(2)} USDC.`,
       };
+    }
+
+    const effectivePayer = verifiedPayerWallet || feePayerWallet;
+    if (!effectivePayer) {
+      return { ok: false, error: "Could not determine transaction payer from on-chain data." };
     }
 
     // 2. Verify invoice reference in Memo instruction or program logs

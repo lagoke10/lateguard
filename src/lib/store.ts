@@ -483,13 +483,34 @@ function writeLocalDisk() {
   }
 }
 
+export function isProductionDurableStorageRequired(): boolean {
+  return (
+    process.env.NODE_ENV === "production" &&
+    process.env.VITEST !== "true" &&
+    process.env.LATEGUARD_ALLOW_EPHEMERAL_STORAGE !== "true"
+  );
+}
+
+function assertDurableStorageInProduction(redis: { url: string; token: string } | null): void {
+  if (!redis && isProductionDurableStorageRequired()) {
+    throw new Error(
+      "DURABLE_STORAGE_REQUIRED: Upstash/Vercel KV Redis (UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN) must be configured in production. Ephemeral memory/disk fallback is disabled."
+    );
+  }
+}
+
 export async function saveInvoiceToCloud(inv: StoredInvoice): Promise<void> {
   const redis = getRedisConfig();
+  assertDurableStorageInProduction(redis);
   if (redis) {
     const res = await redisCommand(["HSET", REDIS_HASH_KEY, inv.id, JSON.stringify(inv)]);
     if (res === null) {
-      throw new Error("Durable Redis storage write failed — aborting to prevent inconsistent state.");
+      throw new Error(
+        "DURABLE_STORAGE_UNAVAILABLE: Redis write failed — aborting to prevent inconsistent state."
+      );
     }
+    getStore().set(inv.id, inv);
+    return;
   }
   getStore().set(inv.id, inv);
   writeLocalDisk();
@@ -497,25 +518,38 @@ export async function saveInvoiceToCloud(inv: StoredInvoice): Promise<void> {
 
 export async function loadInvoiceFromCloud(id: string): Promise<StoredInvoice | undefined> {
   const redis = getRedisConfig();
+  assertDurableStorageInProduction(redis);
   if (redis) {
     const raw = await redisCommand(["HGET", REDIS_HASH_KEY, id]);
-    if (typeof raw === "string" && raw.trim().startsWith("{")) {
-      try {
-        const parsed = normalizeInvoice(JSON.parse(raw) as StoredInvoice);
-        getStore().set(parsed.id, parsed);
-        return parsed;
-      } catch {
-        // Fallback to local map
+    if (raw === null) {
+      const exists = await redisCommand(["HEXISTS", REDIS_HASH_KEY, id]);
+      if (exists === null) {
+        throw new Error(
+          "DURABLE_STORAGE_UNAVAILABLE: Redis read failed — failing closed instead of serving stale memory."
+        );
       }
+      return undefined;
     }
+    if (typeof raw === "string" && raw.trim().startsWith("{")) {
+      const parsed = normalizeInvoice(JSON.parse(raw) as StoredInvoice);
+      getStore().set(parsed.id, parsed);
+      return parsed;
+    }
+    return undefined;
   }
   return getStore().get(id);
 }
 
 export async function listInvoicesFromCloud(): Promise<StoredInvoice[]> {
   const redis = getRedisConfig();
+  assertDurableStorageInProduction(redis);
   if (redis) {
     const raw = await redisCommand(["HGETALL", REDIS_HASH_KEY]);
+    if (raw === null) {
+      throw new Error(
+        "DURABLE_STORAGE_UNAVAILABLE: Redis list read failed — failing closed instead of serving stale memory."
+      );
+    }
     const entries: string[] = [];
     if (Array.isArray(raw)) {
       for (let i = 1; i < raw.length; i += 2) {
@@ -526,14 +560,19 @@ export async function listInvoicesFromCloud(): Promise<StoredInvoice[]> {
         if (typeof val === "string") entries.push(val);
       }
     }
+    const freshList: StoredInvoice[] = [];
     for (const s of entries) {
       try {
         const parsed = normalizeInvoice(JSON.parse(s) as StoredInvoice);
         getStore().set(parsed.id, parsed);
+        freshList.push(parsed);
       } catch {
         // Skip malformed entry
       }
     }
+    return freshList.sort(
+      (a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime()
+    );
   }
   return Array.from(getStore().values()).sort(
     (a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime()
