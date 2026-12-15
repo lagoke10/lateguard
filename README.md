@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://lateguard.vercel.app/"><img src="https://img.shields.io/badge/Live_App-lateguard.vercel.app-047857?style=for-the-badge" alt="Live App" /></a>
   <a href="https://github.com/lagoke10/lateguard"><img src="https://img.shields.io/badge/GitHub-lagoke10%2Flateguard-1D4ED8?style=for-the-badge&logo=github" alt="GitHub" /></a>
   <img src="https://img.shields.io/badge/Track-Payments_%26_Commerce_(CoinGecko_×_Solana)-2563EB?style=for-the-badge" alt="Hackathon Track" />
   <img src="https://img.shields.io/badge/Vitest-9%2F9_Passing-10B981?style=for-the-badge" alt="Tests Passing" />
@@ -24,11 +25,12 @@
 
 | Resource | Link |
 | :--- | :--- |
+| **Live Production App** | [https://lateguard.vercel.app/](https://lateguard.vercel.app/) |
 | **GitHub Repository** | [https://github.com/lagoke10/lateguard](https://github.com/lagoke10/lateguard) |
-| **Create Protected Invoice** | `/create` |
-| **ProofPay Reputation Ledger** | `/dashboard` |
-| **Dynamic Solana Blink Card** | `/blink/[id]` |
-| **Solana Actions Manifest** | `GET /actions.json` |
+| **Create Protected Invoice** | [https://lateguard.vercel.app/create](https://lateguard.vercel.app/create) |
+| **ProofPay Reputation Ledger** | [https://lateguard.vercel.app/dashboard](https://lateguard.vercel.app/dashboard) |
+| **Dynamic Solana Blink Card** | `https://lateguard.vercel.app/blink/[id]` |
+| **Solana Actions Manifest** | `GET https://lateguard.vercel.app/actions.json` |
 
 ---
 
@@ -117,14 +119,14 @@ All CoinGecko calls run server-side with TTL caching, input sanitization, and au
 
 ```bash
 # Check live CoinGecko Solana pool safety for any SPL mint (e.g. BONK)
-curl -s "http://localhost:3005/api/token-safety?mint=DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" | jq '{symbol, safetyLevel, poolTvlUsd, volume24hUsd}'
+curl -s "https://lateguard.vercel.app/api/token-safety?mint=DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" | jq '{symbol, safetyLevel, poolTvlUsd, volume24hUsd}'
 
 # Solana Actions Discovery & Dynamic Invoice Blink
-curl -s http://localhost:3005/actions.json | jq .
-curl -s http://localhost:3005/api/actions/pay/INV-2026-1234 | jq .
+curl -s https://lateguard.vercel.app/actions.json | jq .
+curl -s https://lateguard.vercel.app/api/actions/pay/INV-2026-1234 | jq .
 
 # Authenticated Late-Fee Evaluator (External 1-Min / 5-Min Cron)
-curl -s -H "Authorization: Bearer $CRON_SECRET" http://localhost:3005/api/cron/evaluate | jq .
+curl -s -H "Authorization: Bearer $CRON_SECRET" https://lateguard.vercel.app/api/cron/evaluate | jq .
 ```
 
 ---
