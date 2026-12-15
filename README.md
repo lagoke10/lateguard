@@ -10,8 +10,9 @@
 
 <p align="center">
   <a href="https://lateguard.vercel.app/"><img src="https://img.shields.io/badge/Live_App-lateguard.vercel.app-047857?style=for-the-badge" alt="Live App" /></a>
+  <a href="https://x.com/aia_mascot55/status/2132852277941518459?s=20"><img src="https://img.shields.io/badge/Demo_Video-Watch_on_X-0F172A?style=for-the-badge&logo=x" alt="Demo Video" /></a>
   <a href="https://github.com/lagoke10/lateguard"><img src="https://img.shields.io/badge/GitHub-lagoke10%2Flateguard-1D4ED8?style=for-the-badge&logo=github" alt="GitHub" /></a>
-  <img src="https://img.shields.io/badge/Track-Payments_%26_Commerce_(CoinGecko_×_Solana)-2563EB?style=for-the-badge" alt="Hackathon Track" />
+  <img src="https://img.shields.io/badge/Track-Consumer_Apps_(CoinGecko_×_Solana)-2563EB?style=for-the-badge" alt="Hackathon Track" />
   <img src="https://img.shields.io/badge/Vitest-9%2F9_Passing-10B981?style=for-the-badge" alt="Tests Passing" />
 </p>
 
@@ -26,6 +27,7 @@
 | Resource | Link |
 | :--- | :--- |
 | **Live Production App** | [https://lateguard.vercel.app/](https://lateguard.vercel.app/) |
+| **Demo Video (X)** | [Watch on X](https://x.com/aia_mascot55/status/2132852277941518459?s=20) |
 | **GitHub Repository** | [https://github.com/lagoke10/lateguard](https://github.com/lagoke10/lateguard) |
 | **Create Protected Invoice** | [https://lateguard.vercel.app/create](https://lateguard.vercel.app/create) |
 | **ProofPay Reputation Ledger** | [https://lateguard.vercel.app/dashboard](https://lateguard.vercel.app/dashboard) |
