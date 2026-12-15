@@ -68,6 +68,10 @@ flowchart TD
 | :---: | :---: |
 | ![LateGuard Overview](docs/screenshots/01-landing-overview.png) | ![LateGuard Overdue Invoice & Safety Gate](docs/screenshots/02-overdue-invoice-safety-gate.png) |
 
+| USDC Gas-Bundled Escrow & 72h Dispute Protection | Dynamic Solana Blink (`/blink/[id]`) |
+| :---: | :---: |
+| ![LateGuard Escrow & 72h Dispute Protection](docs/screenshots/03-escrow-dispute-72h.png) | ![LateGuard Dynamic Solana Blink](docs/screenshots/04-blink-proofpay.png) |
+
 ---
 
 ## Security & Two-Sided Fairness Architecture
