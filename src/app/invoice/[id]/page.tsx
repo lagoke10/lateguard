@@ -181,20 +181,11 @@ export default function InvoiceDetailPage() {
 
     try {
       let txSig = "";
-      if (activeMint !== USDC_MINT && jupiterQuote?.rawQuote) {
-        const swapRes = await fetch("/api/swap", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            quoteResponse: jupiterQuote.rawQuote,
-            userPublicKey: publicKey.toBase58(),
-          }),
-        });
-        const swapJson = await swapRes.json();
-        if (!swapRes.ok) throw new Error(swapJson.error || "Jupiter swap build failed");
-        const bytes = Uint8Array.from(atob(swapJson.swapTransaction), (c) => c.charCodeAt(0));
-        const vtx = VersionedTransaction.deserialize(bytes);
-        txSig = await sendTransaction(vtx, connection);
+      if (activeMint !== USDC_MINT) {
+        setStatusMessage(
+          "v1 Settlement Guardrail: Direct verified USDC settlement is enforced so funds route strictly to the freelancer's USDC ATA with an on-chain invoice memo. Select USDC to settle."
+        );
+        return;
       } else {
         // Direct USDC transfer to freelancer + ProofPay Memo attestation
         const usdcMint = new PublicKey(USDC_MINT);
@@ -514,11 +505,13 @@ export default function InvoiceDetailPage() {
                     ? "border-settled bg-emerald-50 text-settled"
                     : isCancelled
                       ? "border-slate-300 bg-slate-100 text-slate-600"
-                      : invoice.disputed
+                      : invoice.status === "settlement_pending_escrow"
                         ? "border-amber-400 bg-amber-50 text-caution"
-                        : valuation.isOverdue
-                          ? "border-overdue bg-red-50 text-overdue"
-                          : "border-cobalt bg-blue-50 text-cobalt"
+                        : disputeActive
+                          ? "border-amber-400 bg-amber-50 text-caution"
+                          : valuation.isOverdue
+                            ? "border-overdue bg-red-50 text-overdue"
+                            : "border-cobalt bg-blue-50 text-cobalt"
                 }`}
               >
                 <div className="text-[11px] font-bold uppercase">
@@ -528,11 +521,13 @@ export default function InvoiceDetailPage() {
                       : "SETTLED LATE"
                     : isCancelled
                       ? "CANCELLED"
-                      : invoice.disputed
-                        ? "DISPUTE PAUSED"
-                        : valuation.isOverdue
-                          ? `OVERDUE · ${valuation.daysLate}D`
-                          : `DUE IN ${valuation.daysUntilDue}D`}
+                      : invoice.status === "settlement_pending_escrow"
+                        ? "ESCROW PENDING"
+                        : disputeActive
+                          ? "DISPUTE PAUSED"
+                          : valuation.isOverdue
+                            ? `OVERDUE · ${valuation.daysLate}D`
+                            : `DUE IN ${valuation.daysUntilDue}D`}
                 </div>
                 <div className="text-[11px] opacity-80">
                   Due {new Date(invoice.dueDateIso).toLocaleDateString()}
@@ -562,9 +557,9 @@ export default function InvoiceDetailPage() {
                   ? `✓ $${(invoice.depositAmountUi ?? depositTargetUsd).toFixed(2)} ${invoice.depositAsset ?? "USDC"} Locked`
                   : `2. ${invoice.goodFaithDepositPct}% USDC Escrow Optional`}
               </span>
-              {invoice.disputed && (
+              {disputeActive && (
                 <span className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 font-semibold text-caution">
-                  ⏸ Slashing Paused (Dispute)
+                  ⏸ Slashing Paused (72h Dispute)
                 </span>
               )}
             </div>

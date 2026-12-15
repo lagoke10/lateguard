@@ -15,6 +15,8 @@ export interface InvoiceValuationInput {
   tiers: LateFeeTier[];
   goodFaithDepositPct: number;
   depositLocked: boolean;
+  /** Actual verified on-chain USDC collateral remaining in escrow (after any prior late-fee releases). */
+  verifiedRemainingEscrowUsdc?: number;
   status: "pending" | "settled";
   settledAtIso?: string;
   liveFxRate: number; // 1 USD -> X local fiat
@@ -65,8 +67,14 @@ export function computeInvoiceValuation(input: InvoiceValuationInput): InvoiceVa
   }
 
   const lateFeeUsd = Number(((input.principalUsd * appliedLateFeePct) / 100).toFixed(2));
+  const theoreticalDepositUsd = Number(
+    ((input.principalUsd * input.goodFaithDepositPct) / 100).toFixed(2)
+  );
   const depositUsd = input.depositLocked
-    ? Number(((input.principalUsd * input.goodFaithDepositPct) / 100).toFixed(2))
+    ? typeof input.verifiedRemainingEscrowUsdc === "number" &&
+      Number.isFinite(input.verifiedRemainingEscrowUsdc)
+      ? Number(Math.max(0, input.verifiedRemainingEscrowUsdc).toFixed(2))
+      : theoreticalDepositUsd
     : 0;
   const grossTotalUsd = Number((input.principalUsd + lateFeeUsd).toFixed(2));
   const netDueUsd = Number(Math.max(0, grossTotalUsd - depositUsd).toFixed(2));

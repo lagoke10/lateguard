@@ -1,62 +1,78 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchDueDateFxRate, fetchFiatAndTokenPrices } from "@/lib/coingecko";
 import { computeInvoiceValuation, DEFAULT_LATE_FEE_TIERS, type LateFeeTier } from "@/lib/late-fee";
-import { createInvoice, listInvoicesFromCloud, toPublicInvoice } from "@/lib/store";
+import { createInvoice, listInvoicesFromCloud, toPublicInvoice, toPublicLedgerSummary } from "@/lib/store";
 
 export async function GET() {
-  const invoices = await listInvoicesFromCloud();
-  const uniqueFiats = Array.from(new Set(invoices.map((i) => i.freelancerCurrency)));
-  const priceMap = new Map<string, Awaited<ReturnType<typeof fetchFiatAndTokenPrices>>>();
+  try {
+    const invoices = await listInvoicesFromCloud();
+    const uniqueFiats = Array.from(new Set(invoices.map((i) => i.freelancerCurrency)));
+    const priceMap = new Map<string, Awaited<ReturnType<typeof fetchFiatAndTokenPrices>>>();
 
-  await Promise.all(
-    uniqueFiats.map(async (code) => {
-      const p = await fetchFiatAndTokenPrices(code);
-      priceMap.set(code, p);
-    })
-  );
+    await Promise.all(
+      uniqueFiats.map(async (code) => {
+        const p = await fetchFiatAndTokenPrices(code);
+        priceMap.set(code, p);
+      })
+    );
 
-  const enriched = await Promise.all(
-    invoices.map(async (inv) => {
-      const prices = priceMap.get(inv.freelancerCurrency)!;
-      const tempVal = computeInvoiceValuation({
-        principalUsd: inv.principalUsd,
-        dueDateIso: inv.dueDateIso,
-        tiers: inv.tiers,
-        goodFaithDepositPct: inv.goodFaithDepositPct,
-        depositLocked: inv.depositLocked,
-        status: inv.status === "settled" ? "settled" : "pending",
-        settledAtIso: inv.settledAtIso,
-        liveFxRate: prices.usdToFiat,
-      });
+    const enriched = await Promise.all(
+      invoices.map(async (inv) => {
+        const prices = priceMap.get(inv.freelancerCurrency)!;
+        const verifiedRemainingEscrowUsdc =
+          typeof inv.verifiedDepositUsdc === "number"
+            ? Math.max(0, inv.verifiedDepositUsdc - (inv.lateFeeReleasedUsd ?? 0))
+            : undefined;
+        const tempVal = computeInvoiceValuation({
+          principalUsd: inv.principalUsd,
+          dueDateIso: inv.dueDateIso,
+          tiers: inv.tiers,
+          goodFaithDepositPct: inv.goodFaithDepositPct,
+          depositLocked: inv.depositLocked,
+          verifiedRemainingEscrowUsdc,
+          status: inv.status === "settled" ? "settled" : "pending",
+          settledAtIso: inv.settledAtIso,
+          liveFxRate: prices.usdToFiat,
+        });
 
-      let dueDateFxRate = prices.usdToFiat;
-      if (tempVal.daysLate > 0) {
-        const hist = await fetchDueDateFxRate(inv.freelancerCurrency, tempVal.daysLate);
-        if (hist.dueRate > 0) dueDateFxRate = hist.dueRate;
-      }
+        let dueDateFxRate = prices.usdToFiat;
+        if (tempVal.daysLate > 0) {
+          const hist = await fetchDueDateFxRate(inv.freelancerCurrency, tempVal.daysLate);
+          if (hist.dueRate > 0) dueDateFxRate = hist.dueRate;
+        }
 
-      const valuation = computeInvoiceValuation({
-        principalUsd: inv.principalUsd,
-        dueDateIso: inv.dueDateIso,
-        tiers: inv.tiers,
-        goodFaithDepositPct: inv.goodFaithDepositPct,
-        depositLocked: inv.depositLocked,
-        status: inv.status === "settled" ? "settled" : "pending",
-        settledAtIso: inv.settledAtIso,
-        liveFxRate: prices.usdToFiat,
-        dueDateFxRate,
-      });
+        const valuation = computeInvoiceValuation({
+          principalUsd: inv.principalUsd,
+          dueDateIso: inv.dueDateIso,
+          tiers: inv.tiers,
+          goodFaithDepositPct: inv.goodFaithDepositPct,
+          depositLocked: inv.depositLocked,
+          verifiedRemainingEscrowUsdc,
+          status: inv.status === "settled" ? "settled" : "pending",
+          settledAtIso: inv.settledAtIso,
+          liveFxRate: prices.usdToFiat,
+          dueDateFxRate,
+        });
 
-      return {
-        invoice: toPublicInvoice(inv),
-        valuation,
-        liveFxRate: prices.usdToFiat,
-        sourceEndpoint: prices.sourceEndpoint,
-      };
-    })
-  );
+        return {
+          invoice: toPublicLedgerSummary(inv),
+          valuation,
+          liveFxRate: prices.usdToFiat,
+          sourceEndpoint: prices.sourceEndpoint,
+        };
+      })
+    );
 
-  return NextResponse.json({ invoices: enriched });
+    return NextResponse.json({ invoices: enriched });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error: "PROVIDER_UNAVAILABLE",
+        message: err instanceof Error ? err.message : "Unable to load live invoice ledger.",
+      },
+      { status: 502 }
+    );
+  }
 }
 
 export async function POST(req: NextRequest) {

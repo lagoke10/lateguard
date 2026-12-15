@@ -6,11 +6,11 @@ import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { TopNav } from "@/components/layout/TopNav";
 import { FooterAttribution } from "@/components/layout/FooterAttribution";
 import { formatFiat } from "@/lib/catalog";
-import type { PublicInvoice } from "@/lib/store";
+import type { PublicLedgerSummary } from "@/lib/store";
 import type { InvoiceValuation } from "@/lib/late-fee";
 
 interface EnrichedItem {
-  invoice: PublicInvoice;
+  invoice: PublicLedgerSummary;
   valuation: InvoiceValuation;
   liveFxRate: number;
 }
@@ -223,8 +223,10 @@ export default function LandingPage() {
                     return (
                       <tr key={invoice.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="px-5 py-3.5">
-                          <div className="font-semibold text-inkPrimary">{invoice.deliverable}</div>
-                          <div className="font-mono text-[11px] text-inkMuted">{invoice.id}</div>
+                          <div className="font-semibold text-inkPrimary">{invoice.id}</div>
+                          <div className="font-mono text-[11px] text-inkMuted">
+                            {invoice.freelancerName}
+                          </div>
                         </td>
                         <td className="px-4 py-3.5 text-inkSecondary">{invoice.clientName}</td>
                         <td className="px-4 py-3.5 font-mono text-[11px] font-semibold">
@@ -232,7 +234,9 @@ export default function LandingPage() {
                             <span className="text-settled">SETTLED</span>
                           ) : isCancelled ? (
                             <span className="text-inkMuted">CANCELLED</span>
-                          ) : invoice.disputed ? (
+                          ) : invoice.status === "settlement_pending_escrow" ? (
+                            <span className="text-caution">ESCROW PENDING</span>
+                          ) : invoice.disputeActive ? (
                             <span className="text-caution">DISPUTE PAUSED</span>
                           ) : isLate ? (
                             <span className="text-overdue">

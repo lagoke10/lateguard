@@ -1,6 +1,7 @@
 import { fetchFiatAndTokenPrices } from "./coingecko";
 import {
-  getEscrowBalances,
+  confirmSubmittedEscrowTx,
+  getEscrowBalancesStrict,
   releaseEscrowLateFeeSol,
   releaseEscrowLateFeeUsdc,
 } from "./escrow-vault";
@@ -11,6 +12,7 @@ import {
   listInvoicesFromCloud,
   loadInvoiceFromCloud,
   recordLateFeeRelease,
+  recordPayoutAttempt,
   releaseInvoiceReleaseLock,
   type StoredInvoice,
 } from "./store";
@@ -97,10 +99,57 @@ export async function evaluateInvoiceLateFeeRelease(invInput: StoredInvoice): Pr
       };
     }
 
-    const balances = await getEscrowBalances(inv.escrowVault.publicKey);
+    // Reconcile any unresolved payout attempt before constructing a replacement transaction
+    const unresolved = (inv.payoutLedger ?? []).find(
+      (p) =>
+        p.kind === "late_fee_release" &&
+        (p.status === "submitted" || p.status === "outcome_unknown") &&
+        p.txSig &&
+        p.lastValidBlockHeight
+    );
+    if (unresolved && unresolved.txSig && unresolved.lastValidBlockHeight) {
+      const check = await confirmSubmittedEscrowTx({
+        txSig: unresolved.txSig,
+        lastValidBlockHeight: unresolved.lastValidBlockHeight,
+        maxPolls: 2,
+        pollMs: 500,
+      });
+      await recordPayoutAttempt(inv.id, {
+        ...unresolved,
+        status: check.status,
+        error: check.error,
+        updatedAtIso: new Date().toISOString(),
+      });
+      if (check.status === "confirmed") {
+        await recordLateFeeRelease(inv.id, {
+          daysLate: 0,
+          lateFeeUsd: (inv.lateFeeReleasedUsd ?? 0) + unresolved.amountUsdc,
+          releasedUsdDelta: unresolved.amountUsdc,
+          releasedUsdc: unresolved.amountUsdc,
+          releaseTxSig: unresolved.txSig,
+          note: `Reconciled confirmed USDC late-fee release (${unresolved.txSig.slice(0, 10)}...).`,
+        });
+        return {
+          actionTaken: "released_onchain",
+          txSig: unresolved.txSig,
+          releasedUsdc: unresolved.amountUsdc,
+          message: `Reconciled confirmed late-fee release (${unresolved.txSig.slice(0, 10)}...).`,
+        };
+      }
+      if (check.status === "outcome_unknown") {
+        return {
+          actionTaken: "locked",
+          txSig: unresolved.txSig,
+          message: `Previous late-fee tx (${unresolved.txSig.slice(0, 10)}...) is still unresolved — waiting for confirmation/expiry before retrying.`,
+        };
+      }
+    }
+
+    const balances = await getEscrowBalancesStrict(inv.escrowVault.publicKey);
 
     // Preferred: Release exact USDC late-fee delta (zero SOL volatility mismatch!)
     if (balances.usdc > 0.01 && balances.sol >= 0.0002) {
+      const attemptId = `latefee-${inv.id}-${val.appliedLateFeePct}-${Date.now()}`;
       const release = await releaseEscrowLateFeeUsdc({
         vault: inv.escrowVault,
         freelancerWallet: inv.freelancerWallet,
@@ -110,6 +159,30 @@ export async function evaluateInvoiceLateFeeRelease(invInput: StoredInvoice): Pr
         delayVisibility: inv.delayVisibility,
       });
 
+      await recordPayoutAttempt(inv.id, {
+        id: attemptId,
+        kind: "late_fee_release",
+        status: release.status,
+        txSig: release.txSig,
+        blockhash: release.blockhash,
+        lastValidBlockHeight: release.lastValidBlockHeight,
+        amountUsdc: release.releasedUsdc,
+        destinationWallet: inv.freelancerWallet,
+        createdAtIso: new Date().toISOString(),
+        updatedAtIso: new Date().toISOString(),
+        error: release.error,
+      });
+
+      if (release.status !== "confirmed") {
+        return {
+          actionTaken: "locked",
+          txSig: release.txSig,
+          message:
+            release.error ||
+            `Submitted late-fee tx (${release.txSig.slice(0, 10)}...) is ${release.status}; awaiting reconciliation.`,
+        };
+      }
+
       await recordLateFeeRelease(inv.id, {
         daysLate: val.daysLate,
         lateFeeUsd: val.lateFeeUsd,
@@ -118,15 +191,15 @@ export async function evaluateInvoiceLateFeeRelease(invInput: StoredInvoice): Pr
         releaseTxSig: release.txSig,
         note:
           inv.delayVisibility === "public"
-            ? `Auto-released $${release.releasedUsdc.toFixed(2)} USDC late-fee delta from Escrow Vault to freelancer + anchored Public Solana Memo.`
-            : `Auto-released $${release.releasedUsdc.toFixed(2)} USDC late-fee delta from Escrow Vault to freelancer (Private delay record — no public Memo).`,
+            ? `Confirmed $${release.releasedUsdc.toFixed(2)} USDC late-fee delta from Escrow Vault to freelancer + anchored Public Solana Memo.`
+            : `Confirmed $${release.releasedUsdc.toFixed(2)} USDC late-fee delta from Escrow Vault to freelancer (Private delay record — no public Memo).`,
       });
 
       return {
         actionTaken: "released_onchain",
         txSig: release.txSig,
         releasedUsdc: release.releasedUsdc,
-        message: `Released $${release.releasedUsdc.toFixed(2)} USDC late fee to freelancer on Solana (${release.txSig.slice(0, 10)}...).`,
+        message: `Confirmed $${release.releasedUsdc.toFixed(2)} USDC late fee to freelancer on Solana (${release.txSig.slice(0, 10)}...).`,
       };
     }
 
@@ -191,7 +264,7 @@ export function startAutoReleaseWorker() {
     try {
       const invoices = await listInvoicesFromCloud();
       const pending = invoices.filter(
-        (i) => i.status === "pending" && i.workDelivered && !i.disputed && !i.lateFeeReleased
+        (i) => i.status === "pending" && i.workDelivered && !isDisputePauseActive(i)
       );
       for (const inv of pending) {
         await evaluateInvoiceLateFeeRelease(inv).catch(() => {});

@@ -127,6 +127,250 @@ function getServerConnection(): Connection {
   return new Connection(rpcUrl, "confirmed");
 }
 
+export type EscrowTxConfirmStatus = "confirmed" | "failed" | "expired" | "outcome_unknown";
+
+export interface ParsedUsdcVerificationResult {
+  ok: true;
+  payerWallet: string;
+  destinationWallet: string;
+  mint: string;
+  amountBaseUnits: string;
+  amountUsdc: number;
+}
+
+export interface ParsedUsdcVerificationError {
+  ok: false;
+  error: string;
+}
+
+export interface RpcVerifyConnectionLike {
+  getParsedTransaction: (
+    signature: string,
+    config?: { maxSupportedTransactionVersion?: number; commitment?: "confirmed" | "finalized" }
+  ) => Promise<{
+    meta: {
+      err: unknown;
+      preTokenBalances?: Array<{
+        owner?: string;
+        mint: string;
+        uiTokenAmount: { amount: string };
+      }> | null;
+      postTokenBalances?: Array<{
+        owner?: string;
+        mint: string;
+        uiTokenAmount: { amount: string };
+      }> | null;
+      logMessages?: string[] | null;
+    } | null;
+    transaction: {
+      message: {
+        accountKeys: Array<{ pubkey: { toBase58(): string } | string; signer?: boolean }>;
+        instructions: Array<{
+          program?: string;
+          programId?: { toBase58(): string } | string;
+          parsed?: unknown;
+          data?: string;
+        }>;
+      };
+    };
+  } | null>;
+}
+
+/**
+ * Strictly verifies an on-chain Solana USDC payment by inspecting the confirmed parsed transaction:
+ * - Confirms tx landed with meta.err === null
+ * - Extracts the on-chain signer (payer) and checks expectedPayerWallet if supplied
+ * - Confirms the destination wallet's USDC balance increased by >= expectedMinBaseUnits (6 decimals)
+ * - Confirms the invoice reference ("LateGuard|<invoiceId>|") is present in the Memo instruction/logs
+ */
+export async function verifyOnChainUsdcPayment(params: {
+  txSig: string;
+  invoiceId: string;
+  expectedRecipientWallet: string;
+  expectedMinBaseUnits: bigint;
+  expectedPayerWallet?: string;
+  connection?: RpcVerifyConnectionLike;
+}): Promise<ParsedUsdcVerificationResult | ParsedUsdcVerificationError> {
+  if (!params.txSig || params.txSig.length < 32) {
+    return { ok: false, error: "Invalid Solana transaction signature format." };
+  }
+  try {
+    const conn: RpcVerifyConnectionLike =
+      params.connection ?? (getServerConnection() as unknown as RpcVerifyConnectionLike);
+    const tx = await conn.getParsedTransaction(params.txSig, {
+      maxSupportedTransactionVersion: 0,
+      commitment: "confirmed",
+    });
+    if (!tx || !tx.meta) {
+      return {
+        ok: false,
+        error: "Confirmed Solana transaction not found yet. Wait a few seconds and retry.",
+      };
+    }
+    if (tx.meta.err) {
+      return {
+        ok: false,
+        error: `Transaction failed on Solana: ${JSON.stringify(tx.meta.err)}`,
+      };
+    }
+
+    // 1. Identify verified on-chain payer (first signer)
+    const keys = tx.transaction.message.accountKeys ?? [];
+    const firstSigner = keys.find((k) => k.signer) ?? keys[0];
+    const payerWallet =
+      typeof firstSigner?.pubkey === "string"
+        ? firstSigner.pubkey
+        : firstSigner?.pubkey?.toBase58?.() ?? "";
+    if (!payerWallet) {
+      return { ok: false, error: "Could not determine transaction payer from on-chain data." };
+    }
+    if (params.expectedPayerWallet && payerWallet !== params.expectedPayerWallet) {
+      return {
+        ok: false,
+        error: `Transaction payer (${payerWallet.slice(0, 8)}...) does not match authorized wallet.`,
+      };
+    }
+
+    // 2. Verify invoice reference in Memo instruction or program logs
+    const expectedRef = `LateGuard|${params.invoiceId}|`;
+    const memoTexts: string[] = [];
+    for (const ix of tx.transaction.message.instructions ?? []) {
+      const pid =
+        typeof ix.programId === "string" ? ix.programId : ix.programId?.toBase58?.() ?? "";
+      if (ix.program === "spl-memo" || pid === SOL_MEMO_PROGRAM_ID) {
+        if (typeof ix.parsed === "string") memoTexts.push(ix.parsed);
+      }
+    }
+    for (const log of tx.meta.logMessages ?? []) {
+      if (log.includes(expectedRef)) memoTexts.push(log);
+    }
+    if (!memoTexts.some((m) => m.includes(expectedRef))) {
+      return {
+        ok: false,
+        error: `Transaction is missing the required invoice memo reference (${expectedRef}).`,
+      };
+    }
+
+    // 3. Verify exact USDC base-unit delta received by expectedRecipientWallet
+    const sumForOwner = (
+      balances:
+        | Array<{ owner?: string; mint: string; uiTokenAmount: { amount: string } }>
+        | null
+        | undefined
+    ): bigint => {
+      let total = BigInt(0);
+      for (const b of balances ?? []) {
+        if (b.mint === USDC_MINT && b.owner === params.expectedRecipientWallet) {
+          total += BigInt(b.uiTokenAmount?.amount || "0");
+        }
+      }
+      return total;
+    };
+
+    const pre = sumForOwner(tx.meta.preTokenBalances);
+    const post = sumForOwner(tx.meta.postTokenBalances);
+    const delta = post - pre;
+
+    if (delta <= BigInt(0)) {
+      return {
+        ok: false,
+        error: `Recipient (${params.expectedRecipientWallet.slice(0, 8)}...) received 0 USDC in this transaction.`,
+      };
+    }
+    if (delta < params.expectedMinBaseUnits) {
+      const gotUsdc = (Number(delta) / 1e6).toFixed(2);
+      const wantUsdc = (Number(params.expectedMinBaseUnits) / 1e6).toFixed(2);
+      return {
+        ok: false,
+        error: `Underpayment detected: received $${gotUsdc} USDC, expected at least $${wantUsdc} USDC.`,
+      };
+    }
+
+    return {
+      ok: true,
+      payerWallet,
+      destinationWallet: params.expectedRecipientWallet,
+      mint: USDC_MINT,
+      amountBaseUnits: delta.toString(),
+      amountUsdc: Number((Number(delta) / 1e6).toFixed(6)),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Failed to verify Solana transaction on RPC.",
+    };
+  }
+}
+
+export async function confirmSubmittedEscrowTx(params: {
+  txSig: string;
+  lastValidBlockHeight: number;
+  connection?: Pick<Connection, "getSignatureStatuses" | "getBlockHeight">;
+  maxPolls?: number;
+  pollMs?: number;
+}): Promise<{ status: EscrowTxConfirmStatus; error?: string }> {
+  const conn = params.connection ?? getServerConnection();
+  const maxPolls = params.maxPolls ?? 12;
+  const pollMs = params.pollMs ?? 1200;
+
+  for (let i = 0; i < maxPolls; i++) {
+    try {
+      const res = await conn.getSignatureStatuses([params.txSig], {
+        searchTransactionHistory: true,
+      });
+      const st = res.value[0];
+      if (st) {
+        if (st.err) {
+          return { status: "failed", error: `On-chain failure: ${JSON.stringify(st.err)}` };
+        }
+        if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") {
+          return { status: "confirmed" };
+        }
+      }
+      const height = await conn.getBlockHeight("confirmed");
+      if (height > params.lastValidBlockHeight) {
+        return {
+          status: "expired",
+          error: `Transaction blockhash expired at block height ${height} > ${params.lastValidBlockHeight}.`,
+        };
+      }
+    } catch {
+      // Transient RPC timeout — keep polling before declaring outcome_unknown
+    }
+    if (i < maxPolls - 1) {
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+  return {
+    status: "outcome_unknown",
+    error: `Submitted (${params.txSig.slice(0, 10)}...) but confirmation timed out; reconcile before retrying.`,
+  };
+}
+
+export async function getEscrowBalancesStrict(
+  escrowPubkey: string,
+  connection?: Pick<Connection, "getBalance" | "getParsedTokenAccountsByOwner">
+): Promise<EscrowBalances> {
+  const conn = connection ?? getServerConnection();
+  const pk = new PublicKey(escrowPubkey);
+  const lamports = await conn.getBalance(pk, "confirmed");
+  let usdc = 0;
+  const tokenAccts = await conn.getParsedTokenAccountsByOwner(pk, {
+    mint: new PublicKey(USDC_MINT),
+  });
+  for (const acct of tokenAccts.value) {
+    const amt = Number(acct.account.data.parsed?.info?.tokenAmount?.uiAmount ?? 0);
+    usdc += amt;
+  }
+  return {
+    sol: Number((lamports / LAMPORTS_PER_SOL).toFixed(6)),
+    usdc: Number(usdc.toFixed(6)),
+  };
+}
+
 export async function verifyConfirmedSolanaTx(
   txSig: string
 ): Promise<{ confirmed: boolean; err?: string }> {
@@ -204,7 +448,15 @@ export async function releaseEscrowLateFeeUsdc(params: {
   invoiceId: string;
   daysLate: number;
   delayVisibility: "public" | "private";
-}): Promise<{ txSig: string; releasedUsdc: number; memoAttached: boolean }> {
+}): Promise<{
+  txSig: string;
+  blockhash: string;
+  lastValidBlockHeight: number;
+  status: EscrowTxConfirmStatus;
+  error?: string;
+  releasedUsdc: number;
+  memoAttached: boolean;
+}> {
   if (params.lateFeeUsd <= 0) {
     throw new Error("Invalid late fee amount.");
   }
@@ -244,14 +496,19 @@ export async function releaseEscrowLateFeeUsdc(params: {
     memoAttached = true;
   }
 
-  const { blockhash } = await conn.getLatestBlockhash("confirmed");
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
   tx.recentBlockhash = blockhash;
   tx.feePayer = escrowKp.publicKey;
   tx.sign(escrowKp);
 
   const txSig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false });
+  const conf = await confirmSubmittedEscrowTx({ txSig, lastValidBlockHeight, connection: conn });
   return {
     txSig,
+    blockhash,
+    lastValidBlockHeight,
+    status: conf.status,
+    error: conf.error,
     releasedUsdc: Number((Number(rawUsdc) / 1e6).toFixed(4)),
     memoAttached,
   };
@@ -331,18 +588,41 @@ export async function refundEscrowToClient(params: {
   vault: EncryptedEscrowVault;
   clientWallet: string;
   invoiceId: string;
-}): Promise<{ txSig: string; refundedUsdc: number; refundedSol: number }> {
+}): Promise<{
+  txSig: string;
+  blockhash: string;
+  lastValidBlockHeight: number;
+  status: EscrowTxConfirmStatus;
+  error?: string;
+  refundedUsdc: number;
+  refundedSol: number;
+}> {
   const conn = getServerConnection();
   const escrowKp = decryptEscrowKeypair(params.vault);
   const clientPk = new PublicKey(params.clientWallet);
   const usdcMint = new PublicKey(USDC_MINT);
 
-  const balances = await getEscrowBalances(escrowKp.publicKey.toBase58());
+  // Fail closed on RPC outage so we never cancel without refunding
+  const balances = await getEscrowBalancesStrict(escrowKp.publicKey.toBase58(), conn);
   const lamports = await conn.getBalance(escrowKp.publicKey, "confirmed");
-  const feeBuffer = 20_000;
+  const destAta = deriveAta(clientPk, usdcMint);
+  let needsAtaRent = false;
+  if (balances.usdc > 0) {
+    const ataInfo = await conn.getAccountInfo(destAta, "confirmed");
+    needsAtaRent = !ataInfo;
+  }
+  const ataRentLamports = needsAtaRent ? 2_050_000 : 0; // ~0.00205 SOL SPL ATA rent exemption
+  const feeBuffer = 25_000 + ataRentLamports;
 
   if (balances.usdc <= 0 && lamports <= feeBuffer) {
     throw new Error("Escrow vault has no locked funds to refund.");
+  }
+  if (balances.usdc > 0 && lamports < feeBuffer) {
+    throw new Error(
+      `Escrow vault SOL (${(lamports / LAMPORTS_PER_SOL).toFixed(5)} SOL) is below required fee${
+        needsAtaRent ? " + recipient USDC ATA rent (~0.00208 SOL)" : ""
+      }. Top up escrow gas before refunding.`
+    );
   }
 
   const tx = new Transaction();
@@ -351,8 +631,9 @@ export async function refundEscrowToClient(params: {
   if (balances.usdc > 0) {
     const rawUsdc = BigInt(Math.floor(balances.usdc * 1e6));
     const sourceAta = deriveAta(escrowKp.publicKey, usdcMint);
-    const destAta = deriveAta(clientPk, usdcMint);
-    tx.add(buildCreateAtaIdempotentIx(escrowKp.publicKey, destAta, clientPk, usdcMint));
+    if (needsAtaRent) {
+      tx.add(buildCreateAtaIdempotentIx(escrowKp.publicKey, destAta, clientPk, usdcMint));
+    }
     tx.add(buildSplTransferIx(sourceAta, destAta, escrowKp.publicKey, rawUsdc));
     refundedUsdc = Number((Number(rawUsdc) / 1e6).toFixed(4));
   }
@@ -376,14 +657,19 @@ export async function refundEscrowToClient(params: {
     })
   );
 
-  const { blockhash } = await conn.getLatestBlockhash("confirmed");
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
   tx.recentBlockhash = blockhash;
   tx.feePayer = escrowKp.publicKey;
   tx.sign(escrowKp);
 
   const txSig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false });
+  const conf = await confirmSubmittedEscrowTx({ txSig, lastValidBlockHeight, connection: conn });
   return {
     txSig,
+    blockhash,
+    lastValidBlockHeight,
+    status: conf.status,
+    error: conf.error,
     refundedUsdc,
     refundedSol: Number((refundLamports / LAMPORTS_PER_SOL).toFixed(6)),
   };
@@ -398,13 +684,20 @@ export async function releaseEscrowDepositOnSettlement(params: {
   vault: EncryptedEscrowVault;
   freelancerWallet: string;
   invoiceId: string;
-}): Promise<{ txSig: string; releasedUsdc: number }> {
+}): Promise<{
+  txSig: string;
+  blockhash: string;
+  lastValidBlockHeight: number;
+  status: EscrowTxConfirmStatus;
+  error?: string;
+  releasedUsdc: number;
+}> {
   const conn = getServerConnection();
   const escrowKp = decryptEscrowKeypair(params.vault);
   const freelancerPk = new PublicKey(params.freelancerWallet);
   const usdcMint = new PublicKey(USDC_MINT);
 
-  const balances = await getEscrowBalances(escrowKp.publicKey.toBase58());
+  const balances = await getEscrowBalancesStrict(escrowKp.publicKey.toBase58(), conn);
   if (balances.usdc <= 0 || balances.sol < 0.0002) {
     throw new Error("No releasable USDC deposit in Escrow Vault.");
   }
@@ -424,14 +717,19 @@ export async function releaseEscrowDepositOnSettlement(params: {
     })
   );
 
-  const { blockhash } = await conn.getLatestBlockhash("confirmed");
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
   tx.recentBlockhash = blockhash;
   tx.feePayer = escrowKp.publicKey;
   tx.sign(escrowKp);
 
   const txSig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false });
+  const conf = await confirmSubmittedEscrowTx({ txSig, lastValidBlockHeight, connection: conn });
   return {
     txSig,
+    blockhash,
+    lastValidBlockHeight,
+    status: conf.status,
+    error: conf.error,
     releasedUsdc: Number((Number(rawUsdc) / 1e6).toFixed(4)),
   };
 }

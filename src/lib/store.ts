@@ -1,7 +1,34 @@
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { type LateFeeTier } from "./late-fee";
 import { createEncryptedEscrowVault, type EncryptedEscrowVault } from "./escrow-vault";
+
+export interface PayoutAttempt {
+  id: string;
+  kind: "late_fee_release" | "settlement_escrow_release" | "cancel_refund";
+  status: "submitted" | "confirmed" | "failed" | "expired" | "outcome_unknown";
+  txSig?: string;
+  blockhash?: string;
+  lastValidBlockHeight?: number;
+  amountUsdc: number;
+  amountSol?: number;
+  destinationWallet: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+  error?: string;
+}
+
+export interface VerifiedPaymentReceipt {
+  txSig: string;
+  kind: "deposit" | "settlement";
+  payerWallet: string;
+  destinationWallet: string;
+  mint: string;
+  amountBaseUnits: string;
+  amountUsdc: number;
+  verifiedAtIso: string;
+}
 
 export interface DelayRecord {
   recordedAtIso: string;
@@ -41,7 +68,12 @@ export interface StoredInvoice {
   depositLocked: boolean;
   depositAsset?: "SOL" | "USDC";
   depositAmountUi?: number;
+  verifiedDepositUsdc?: number;
+  verifiedFundingWallet?: string;
   depositTxSig?: string;
+  depositReceipt?: VerifiedPaymentReceipt;
+  clientAcceptedAtIso?: string;
+  clientAcceptedWallet?: string;
   workDelivered: boolean;
   deliveredAtIso?: string;
   deliveryNote?: string;
@@ -56,14 +88,16 @@ export interface StoredInvoice {
   lateFeeReleaseTxSig?: string;
   lateFeeReleasedUsdc?: number;
   lateFeeReleasedSol?: number;
+  payoutLedger?: PayoutAttempt[];
   delayRecord?: DelayRecord;
-  status: "pending" | "settled" | "cancelled";
+  status: "pending" | "settlement_pending_escrow" | "settled" | "cancelled";
   cancelledAtIso?: string;
   refundTxSig?: string;
   settledAtIso?: string;
   settledTokenSymbol?: string;
   settledAmountUsd?: number;
   settledTxSig?: string;
+  settlementReceipt?: VerifiedPaymentReceipt;
   escrowSettlementTxSig?: string;
   memoAttestation?: string;
 }
@@ -126,15 +160,71 @@ export function canOpenDisputePause(
   return { ok: true };
 }
 
-export interface PublicInvoice extends Omit<StoredInvoice, "escrowVault"> {
+export interface PublicInvoice extends Omit<StoredInvoice, "escrowVault" | "clientEmail"> {
+  escrowPublicKey: string;
+  clientEmail?: string;
+}
+
+export interface PublicLedgerSummary {
+  id: string;
+  freelancerName: string;
+  freelancerWallet: string;
+  clientName: string;
+  principalUsd: number;
+  freelancerCurrency: string;
+  dueDateIso: string;
+  createdAtIso: string;
+  goodFaithDepositPct: number;
+  depositLocked: boolean;
+  verifiedDepositUsdc?: number;
+  workDelivered: boolean;
+  disputeActive: boolean;
+  delayVisibility: "public" | "private";
+  status: StoredInvoice["status"];
+  settledAtIso?: string;
+  settledTxSig?: string;
+  lateFeeReleasedUsd?: number;
   escrowPublicKey: string;
 }
 
-export function toPublicInvoice(inv: StoredInvoice): PublicInvoice {
-  const { escrowVault, ...rest } = inv;
+export function toPublicInvoice(
+  inv: StoredInvoice,
+  opts?: { includePrivateFields?: boolean }
+): PublicInvoice {
+  const { escrowVault, clientEmail, ...rest } = inv;
+  const includePrivate = Boolean(opts?.includePrivateFields);
   return {
     ...rest,
+    ...(includePrivate && clientEmail ? { clientEmail } : {}),
+    ...(includePrivate || inv.delayVisibility === "public" ? {} : { delayRecord: undefined }),
     escrowPublicKey: escrowVault.publicKey,
+  };
+}
+
+export function toPublicLedgerSummary(
+  inv: StoredInvoice,
+  nowMs = Date.now()
+): PublicLedgerSummary {
+  return {
+    id: inv.id,
+    freelancerName: inv.freelancerName,
+    freelancerWallet: inv.freelancerWallet,
+    clientName: inv.clientName,
+    principalUsd: inv.principalUsd,
+    freelancerCurrency: inv.freelancerCurrency,
+    dueDateIso: inv.dueDateIso,
+    createdAtIso: inv.createdAtIso,
+    goodFaithDepositPct: inv.goodFaithDepositPct,
+    depositLocked: inv.depositLocked,
+    verifiedDepositUsdc: inv.verifiedDepositUsdc,
+    workDelivered: inv.workDelivered,
+    disputeActive: isDisputePauseActive(inv, nowMs),
+    delayVisibility: inv.delayVisibility,
+    status: inv.status,
+    settledAtIso: inv.settledAtIso,
+    settledTxSig: inv.settledTxSig,
+    lateFeeReleasedUsd: inv.lateFeeReleasedUsd,
+    escrowPublicKey: inv.escrowVault.publicKey,
   };
 }
 
@@ -185,7 +275,66 @@ const g = globalThis as unknown as {
   __lateguardStore?: Map<string, StoredInvoice>;
   __lateguardLoaded?: boolean;
   __lateguardLocks?: Map<string, { token: string; expiresAt: number }>;
+  __lateguardReceipts?: Map<string, string>;
 };
+
+const REDIS_RECEIPTS_KEY = "lateguard:verified_receipts:v1";
+
+export async function claimVerifiedReceiptSig(
+  txSig: string,
+  invoiceId: string
+): Promise<{ claimed: true } | { claimed: false; existingInvoiceId: string }> {
+  const redis = getRedisConfig();
+  if (redis) {
+    const added = await redisCommand(["HSETNX", REDIS_RECEIPTS_KEY, txSig, invoiceId]);
+    if (added === 1 || added === "1") {
+      return { claimed: true };
+    }
+    const existing = await redisCommand(["HGET", REDIS_RECEIPTS_KEY, txSig]);
+    return {
+      claimed: false,
+      existingInvoiceId: typeof existing === "string" ? existing : "unknown",
+    };
+  }
+  if (!g.__lateguardReceipts) g.__lateguardReceipts = new Map();
+  const existing = g.__lateguardReceipts.get(txSig);
+  if (existing) {
+    return { claimed: false, existingInvoiceId: existing };
+  }
+  g.__lateguardReceipts.set(txSig, invoiceId);
+  return { claimed: true };
+}
+
+export async function recordPayoutAttempt(
+  invoiceId: string,
+  attempt: PayoutAttempt
+): Promise<StoredInvoice | undefined> {
+  const inv = await loadInvoiceFromCloud(invoiceId);
+  if (!inv) return undefined;
+  const list = inv.payoutLedger ?? [];
+  const idx = list.findIndex((p) => p.id === attempt.id);
+  if (idx >= 0) {
+    list[idx] = attempt;
+  } else {
+    list.push(attempt);
+  }
+  inv.payoutLedger = list;
+  await saveInvoiceToCloud(inv);
+  return inv;
+}
+
+export async function recordClientAcceptance(
+  invoiceId: string,
+  clientWallet: string
+): Promise<StoredInvoice | undefined> {
+  const inv = await loadInvoiceFromCloud(invoiceId);
+  if (!inv || inv.status !== "pending") return undefined;
+  inv.clientAcceptedAtIso = new Date().toISOString();
+  inv.clientAcceptedWallet = clientWallet;
+  if (!inv.clientWallet) inv.clientWallet = clientWallet;
+  await saveInvoiceToCloud(inv);
+  return inv;
+}
 
 export async function acquireInvoiceReleaseLock(
   invoiceId: string,
@@ -329,8 +478,20 @@ export async function createInvoice(
     "id" | "createdAtIso" | "status" | "escrowVault" | "lateFeeReleased" | "workDelivered" | "disputed"
   >
 ): Promise<StoredInvoice> {
-  const num = Math.floor(1000 + Math.random() * 8999);
-  const id = `INV-${new Date().getFullYear()}-${num}`;
+  const year = new Date().getFullYear();
+  let id = "";
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const suffix = crypto.randomBytes(4).toString("hex").toUpperCase();
+    const candidate = `INV-${year}-${suffix}`;
+    const existing = await loadInvoiceFromCloud(candidate);
+    if (!existing) {
+      id = candidate;
+      break;
+    }
+  }
+  if (!id) {
+    throw new Error("Unable to generate a unique invoice ID.");
+  }
   const inv: StoredInvoice = {
     ...input,
     id,
@@ -339,6 +500,7 @@ export async function createInvoice(
     workDelivered: false,
     disputed: false,
     lateFeeReleased: false,
+    payoutLedger: [],
     status: "pending",
   };
   await saveInvoiceToCloud(inv);
@@ -418,17 +580,22 @@ export async function settleInvoice(
     memoAttestation: string;
     clientWallet?: string;
     escrowSettlementTxSig?: string;
+    settlementReceipt?: VerifiedPaymentReceipt;
+    status?: "settled" | "settlement_pending_escrow";
   }
 ): Promise<StoredInvoice | undefined> {
   const inv = await loadInvoiceFromCloud(id);
   if (!inv) return undefined;
-  inv.status = "settled";
+  inv.status = params.status ?? "settled";
   inv.disputed = false;
-  inv.settledAtIso = new Date().toISOString();
+  if (inv.status === "settled") {
+    inv.settledAtIso = new Date().toISOString();
+  }
   inv.settledTxSig = params.txSig;
   inv.settledTokenSymbol = params.tokenSymbol;
   inv.settledAmountUsd = params.amountUsd;
   inv.memoAttestation = params.memoAttestation;
+  if (params.settlementReceipt) inv.settlementReceipt = params.settlementReceipt;
   if (params.clientWallet) inv.clientWallet = params.clientWallet;
   if (params.escrowSettlementTxSig) inv.escrowSettlementTxSig = params.escrowSettlementTxSig;
   await saveInvoiceToCloud(inv);
@@ -437,7 +604,13 @@ export async function settleInvoice(
 
 export async function lockGoodFaithDeposit(
   id: string,
-  params: { txSig: string; asset: "SOL" | "USDC"; amountUi: number; clientWallet?: string }
+  params: {
+    txSig: string;
+    asset: "SOL" | "USDC";
+    amountUi: number;
+    clientWallet?: string;
+    receipt?: VerifiedPaymentReceipt;
+  }
 ): Promise<StoredInvoice | undefined> {
   const inv = await loadInvoiceFromCloud(id);
   if (!inv) return undefined;
@@ -445,7 +618,16 @@ export async function lockGoodFaithDeposit(
   inv.depositTxSig = params.txSig;
   inv.depositAsset = params.asset;
   inv.depositAmountUi = params.amountUi;
-  if (params.clientWallet) inv.clientWallet = params.clientWallet;
+  if (params.receipt) {
+    inv.depositReceipt = params.receipt;
+    inv.verifiedDepositUsdc = Number(
+      ((inv.verifiedDepositUsdc ?? 0) + params.receipt.amountUsdc).toFixed(6)
+    );
+    inv.verifiedFundingWallet = params.receipt.payerWallet;
+    inv.clientWallet = params.receipt.payerWallet;
+  } else if (params.clientWallet) {
+    inv.clientWallet = params.clientWallet;
+  }
   await saveInvoiceToCloud(inv);
   return inv;
 }
