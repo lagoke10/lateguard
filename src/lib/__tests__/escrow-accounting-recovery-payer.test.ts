@@ -800,6 +800,7 @@ describe("Issue 2 — Recoverable Refunds & Payouts (Offline Mocked Storage & Ch
   it("recovers settlement_pending_escrow in the worker even when escrow balance read failed before any payout record existed", async () => {
     const stuckInv = makeSyntheticInvoice({
       status: "settlement_pending_escrow",
+      settledTxSig: "V".repeat(64),
       payoutLedger: [], // No payout record created yet because balance read failed during settle!
     });
     const env = makeInMemoryPayoutEnv(stuckInv);
@@ -845,6 +846,136 @@ describe("Issue 2 — Recoverable Refunds & Payouts (Offline Mocked Storage & Ch
     expect(broadcastCount).toBe(1);
     expect(env.getStored().status).toBe("settled");
     expect(env.getStored().payoutLedger?.filter((p) => p.status === "confirmed").length).toBe(1);
+  });
+
+  it("finalizes a paid settlement_pending_escrow invoice with 0 USDC and 0.002 SOL leftover gas without building, signing, or broadcasting a tx, and preserves settledAtIso across repeated scheduler runs", async () => {
+    const paidInv = makeSyntheticInvoice({
+      status: "settlement_pending_escrow",
+      settledTxSig: "P".repeat(64),
+      payoutLedger: [],
+    });
+    const env = makeInMemoryPayoutEnv(paidInv);
+
+    let buildCount = 0;
+    let broadcastCount = 0;
+    const forbiddenChain: PayoutChainAdapter = {
+      buildAndSign: async () => {
+        buildCount += 1;
+        throw new Error("Must not build/sign a USDC payout when escrow holds 0 USDC");
+      },
+      broadcast: async () => {
+        broadcastCount += 1;
+        throw new Error("Must not broadcast when escrow holds 0 USDC");
+      },
+      confirm: async () => ({ status: "confirmed" }),
+    };
+
+    // Run 1: 0 USDC, 0.002 SOL leftover gas -> finalizes to settled cleanly with 0 builds / 0 broadcasts
+    const run1 = await evaluateInvoiceLateFeeRelease(env.getStored(), {
+      storage: env.storage,
+      getBalances: async () => ({ usdc: 0, sol: 0.002 }),
+      settlementChain: forbiddenChain,
+    });
+    expect(run1.actionTaken).toBe("released_onchain");
+    expect(buildCount).toBe(0);
+    expect(broadcastCount).toBe(0);
+
+    const afterRun1 = env.getStored();
+    expect(afterRun1.status).toBe("settled");
+    expect(typeof afterRun1.settledAtIso).toBe("string");
+    expect(afterRun1.payoutLedger?.length ?? 0).toBe(0);
+    const originalSettledAt = afterRun1.settledAtIso!;
+
+    // Small delay to ensure any accidental timestamp overwrite would differ
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Run 2 & Run 3 (repeated scheduler ticks): preserve original settledAtIso and create no duplicate ledger entries
+    const run2 = await evaluateInvoiceLateFeeRelease(env.getStored(), {
+      storage: env.storage,
+      getBalances: async () => ({ usdc: 0, sol: 0.002 }),
+      settlementChain: forbiddenChain,
+    });
+    const run3 = await evaluateInvoiceLateFeeRelease(env.getStored(), {
+      storage: env.storage,
+      getBalances: async () => ({ usdc: 0, sol: 0.002 }),
+      settlementChain: forbiddenChain,
+    });
+    expect(run2.actionTaken).toBe("already_released");
+    expect(run3.actionTaken).toBe("already_released");
+    expect(buildCount).toBe(0);
+    expect(broadcastCount).toBe(0);
+    expect(env.getStored().status).toBe("settled");
+    expect(env.getStored().settledAtIso).toBe(originalSettledAt);
+    expect(env.getStored().payoutLedger?.length ?? 0).toBe(0);
+  });
+
+  it("keeps settlement_pending_escrow pending when balance read fails or an existing payout is outcome_unknown, and runs normal payout recovery when USDC remains", async () => {
+    // Case A: unresolved outcome_unknown payout attempt -> MUST remain pending even if balance read would return 0 USDC
+    const unresolvedInv = makeSyntheticInvoice({
+      status: "settlement_pending_escrow",
+      settledTxSig: "U".repeat(64),
+      payoutLedger: [
+        {
+          id: "unresolved-settle",
+          operationId: "settle-escrow:unresolved-case",
+          kind: "settlement_escrow_release",
+          amountUsdc: 50,
+          amountBaseUnits: "50000000",
+          destinationWallet: Keypair.generate().publicKey.toBase58(),
+          txSig: "X".repeat(64),
+          blockhash: "BH_UNK",
+          lastValidBlockHeight: 9999,
+          status: "outcome_unknown",
+          appliedToLedger: false,
+          createdAtIso: new Date().toISOString(),
+          updatedAtIso: new Date().toISOString(),
+        },
+      ],
+    });
+    const unresolvedEnv = makeInMemoryPayoutEnv(unresolvedInv);
+
+    const unresolvedRes = await evaluateInvoiceLateFeeRelease(unresolvedEnv.getStored(), {
+      storage: unresolvedEnv.storage,
+      getBalances: async () => ({ usdc: 0, sol: 0.002 }),
+      confirm: async () => ({ status: "outcome_unknown", error: "Still pending on RPC" }),
+    });
+    expect(unresolvedRes.actionTaken).toBe("locked");
+    expect(unresolvedEnv.getStored().status).toBe("settlement_pending_escrow");
+
+    // Case B: vault with remaining USDC (25 USDC + 0.002 SOL) follows the normal payout recovery path
+    const remainingUsdcInv = makeSyntheticInvoice({
+      status: "settlement_pending_escrow",
+      settledTxSig: "R".repeat(64),
+      payoutLedger: [],
+    });
+    const remainingEnv = makeInMemoryPayoutEnv(remainingUsdcInv);
+    let broadcastCount = 0;
+    const normalChain: PayoutChainAdapter = {
+      buildAndSign: async () => ({
+        txSig: "N".repeat(64),
+        serializedTx: new Uint8Array([5]),
+        blockhash: "BH_NORMAL",
+        lastValidBlockHeight: 8888,
+        amountBaseUnits: 25_000_000,
+        amountUsdc: 25,
+        destinationWallet: remainingUsdcInv.freelancerWallet,
+      }),
+      broadcast: async () => {
+        broadcastCount += 1;
+        return "N".repeat(64);
+      },
+      confirm: async () => ({ status: "confirmed" }),
+    };
+
+    const normalRes = await evaluateInvoiceLateFeeRelease(remainingEnv.getStored(), {
+      storage: remainingEnv.storage,
+      getBalances: async () => ({ usdc: 25, sol: 0.002 }),
+      settlementChain: normalChain,
+    });
+    expect(normalRes.actionTaken).toBe("released_onchain");
+    expect(broadcastCount).toBe(1);
+    expect(remainingEnv.getStored().status).toBe("settled");
+    expect(remainingEnv.getStored().payoutLedger?.filter((p) => p.status === "confirmed").length).toBe(1);
   });
 
   it("fails closed in production storage when Redis is absent instead of falling back to memory/disk", async () => {

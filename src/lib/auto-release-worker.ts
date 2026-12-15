@@ -15,11 +15,14 @@ import {
   type PayoutStorageAdapter,
 } from "./payout-service";
 import {
+  acquireInvoiceReleaseLock,
   cancelInvoiceAndRecordRefund,
   getConfirmedLedgerBaseUnits,
   isDisputePauseActive,
   listInvoicesFromCloud,
+  loadInvoiceFromCloud,
   recordLateFeeRelease,
+  releaseInvoiceReleaseLock,
   saveInvoiceToCloud,
   type StoredInvoice,
 } from "./store";
@@ -57,7 +60,11 @@ export async function evaluateInvoiceLateFeeRelease(
     confirm: deps?.confirm,
   });
   const pendingOrApplied = reconciled.find(
-    (r) => r.status === "outcome_unknown" || r.status === "confirmed" || r.status === "locked"
+    (r) =>
+      r.status === "outcome_unknown" ||
+      r.status === "confirmed" ||
+      r.status === "locked" ||
+      r.status === "storage_error"
   );
   if (pendingOrApplied) {
     return {
@@ -70,21 +77,72 @@ export async function evaluateInvoiceLateFeeRelease(
 
   // 2. Recover invoices stuck in settlement_pending_escrow when no payout record existed yet
   //    (e.g. escrow balance read failed during settlement before a PayoutAttempt could be persisted).
+  //    Settlement obligation is strictly USDC — evaluate independently of leftover SOL gas balance.
   if (inv.status === "settlement_pending_escrow") {
-    const balances = await getBalances(inv.escrowVault.publicKey);
-    if (balances.usdc <= 0 && balances.sol <= 0.001) {
-      const fresh = (await (deps?.storage ? deps.storage.loadInvoice(inv.id) : Promise.resolve(inv))) ?? inv;
-      fresh.status = "settled";
-      fresh.settledAtIso = fresh.settledAtIso ?? new Date().toISOString();
-      if (deps?.storage) {
-        await deps.storage.saveInvoice(fresh);
-      } else {
-        await saveInvoiceToCloud(fresh);
-      }
+    if (!inv.settledTxSig && !inv.settlementReceipt) {
       return {
-        actionTaken: "released_onchain",
-        message: "Escrow balance is already 0 — finalized settlement_pending_escrow to settled.",
+        actionTaken: "locked",
+        message:
+          "SETTLEMENT_RECEIPT_MISSING: Invoice is in settlement_pending_escrow without a verified client settlement payment.",
       };
+    }
+
+    const balances = await getBalances(inv.escrowVault.publicKey);
+    if (balances.usdc <= 0) {
+      const acquire = deps?.storage
+        ? (id: string) => deps.storage!.acquireLock(id, 45)
+        : (id: string) => acquireInvoiceReleaseLock(id, 45);
+      const release = deps?.storage
+        ? (id: string, tok: string) => deps.storage!.releaseLock(id, tok)
+        : (id: string, tok: string) => releaseInvoiceReleaseLock(id, tok);
+      const load = deps?.storage
+        ? (id: string) => deps.storage!.loadInvoice(id)
+        : (id: string) => loadInvoiceFromCloud(id);
+      const save = deps?.storage
+        ? (record: StoredInvoice) => deps.storage!.saveInvoice(record)
+        : (record: StoredInvoice) => saveInvoiceToCloud(record);
+
+      const lockToken = await acquire(inv.id);
+      if (!lockToken) {
+        return {
+          actionTaken: "locked",
+          message: "Another escrow operation is already in progress for this invoice.",
+        };
+      }
+      try {
+        const fresh = (await load(inv.id)) ?? inv;
+        if (fresh.status === "settled") {
+          return {
+            actionTaken: "already_released",
+            message: "Invoice is already settled.",
+          };
+        }
+        const hasUnresolvedPayout = (fresh.payoutLedger ?? []).some(
+          (p) =>
+            p.status === "pending_submit" ||
+            p.status === "submitted" ||
+            p.status === "outcome_unknown" ||
+            (p.status === "confirmed" && !p.appliedToLedger)
+        );
+        if (hasUnresolvedPayout) {
+          return {
+            actionTaken: "locked",
+            message:
+              "An unresolved payout attempt exists on this invoice; deferring zero-USDC finalization until reconciled.",
+          };
+        }
+
+        fresh.status = "settled";
+        fresh.settledAtIso = fresh.settledAtIso ?? new Date().toISOString();
+        await save(fresh);
+        return {
+          actionTaken: "released_onchain",
+          message:
+            "Escrow USDC balance is 0 (leftover SOL gas handled separately) — finalized settlement_pending_escrow to settled.",
+        };
+      } finally {
+        await release(inv.id, lockToken).catch(() => {});
+      }
     }
 
     const res = await executeRecoverableEscrowPayout({
