@@ -22,9 +22,24 @@ export async function GET(req: NextRequest) {
   }
 
   const invoices = await listInvoicesFromCloud();
-  const eligible = invoices.filter(
-    (i) => i.status === "pending" && i.workDelivered && !isDisputePauseActive(i)
-  );
+  // Include ALL pending refunds, pending final settlement releases, unresolved payout attempts, AND overdue invoices
+  const eligible = invoices.filter((i) => {
+    const hasUnresolvedPayout = (i.payoutLedger ?? []).some(
+      (p) =>
+        p.status === "pending_submit" ||
+        p.status === "submitted" ||
+        p.status === "outcome_unknown" ||
+        (p.status === "confirmed" && !p.appliedToLedger)
+    );
+    if (
+      hasUnresolvedPayout ||
+      i.status === "refund_pending" ||
+      i.status === "settlement_pending_escrow"
+    ) {
+      return true;
+    }
+    return i.status === "pending" && i.workDelivered && !isDisputePauseActive(i);
+  });
 
   const results = [];
   for (const inv of eligible) {

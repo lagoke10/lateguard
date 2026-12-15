@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import bs58 from "bs58";
 import {
   Connection,
   Keypair,
@@ -9,6 +10,7 @@ import {
   TransactionInstruction,
 } from "@solana/web3.js";
 import { SOL_MEMO_PROGRAM_ID, USDC_MINT } from "./catalog";
+import type { SignedPayoutPayload } from "./payout-service";
 
 const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const ASSOCIATED_TOKEN_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
@@ -151,11 +153,13 @@ export interface RpcVerifyConnectionLike {
     meta: {
       err: unknown;
       preTokenBalances?: Array<{
+        accountIndex?: number;
         owner?: string;
         mint: string;
         uiTokenAmount: { amount: string };
       }> | null;
       postTokenBalances?: Array<{
+        accountIndex?: number;
         owner?: string;
         mint: string;
         uiTokenAmount: { amount: string };
@@ -179,7 +183,7 @@ export interface RpcVerifyConnectionLike {
 /**
  * Strictly verifies an on-chain Solana USDC payment by inspecting the confirmed parsed transaction:
  * - Confirms tx landed with meta.err === null
- * - Extracts the on-chain signer (payer) and checks expectedPayerWallet if supplied
+ * - Verifies the actual USDC SPL transfer authority (and source owner) against server-derived authorizedPayers
  * - Confirms the destination wallet's USDC balance increased by >= expectedMinBaseUnits (6 decimals)
  * - Confirms the invoice reference ("LateGuard|<invoiceId>|") is present in the Memo instruction/logs
  */
@@ -188,12 +192,25 @@ export async function verifyOnChainUsdcPayment(params: {
   invoiceId: string;
   expectedRecipientWallet: string;
   expectedMinBaseUnits: bigint;
+  /** Server-derived set of authorized payers (accepted client, funding wallet, or authorized third-party payers). */
+  authorizedPayers?: ReadonlySet<string>;
+  /** Legacy compatibility: single expected payer wallet if authorizedPayers is not supplied. */
   expectedPayerWallet?: string;
   connection?: RpcVerifyConnectionLike;
 }): Promise<ParsedUsdcVerificationResult | ParsedUsdcVerificationError> {
   if (!params.txSig || params.txSig.length < 32) {
     return { ok: false, error: "Invalid Solana transaction signature format." };
   }
+
+  // Enforce server-side payer authorization whenever authorizedPayers is provided
+  if (params.authorizedPayers !== undefined && params.authorizedPayers.size === 0) {
+    return {
+      ok: false,
+      error:
+        "PAYER_AUTHORIZATION_REQUIRED: No accepted client or authorized payer is bound to this invoice. Client must accept terms or be authorized before payment verification.",
+    };
+  }
+
   try {
     const conn: RpcVerifyConnectionLike =
       params.connection ?? (getServerConnection() as unknown as RpcVerifyConnectionLike);
@@ -214,20 +231,91 @@ export async function verifyOnChainUsdcPayment(params: {
       };
     }
 
-    // 1. Identify verified on-chain payer (first signer)
+    // 1. Identify actual USDC SPL transfer authority & source owner (not just fee payer)
     const keys = tx.transaction.message.accountKeys ?? [];
+    const keyStrings = keys.map((k) =>
+      typeof k.pubkey === "string" ? k.pubkey : k.pubkey?.toBase58?.() ?? ""
+    );
     const firstSigner = keys.find((k) => k.signer) ?? keys[0];
-    const payerWallet =
+    const feePayerWallet =
       typeof firstSigner?.pubkey === "string"
         ? firstSigner.pubkey
         : firstSigner?.pubkey?.toBase58?.() ?? "";
-    if (!payerWallet) {
+
+    const preBalances = tx.meta.preTokenBalances ?? [];
+    const postBalances = tx.meta.postTokenBalances ?? [];
+
+    let transferAuthority = "";
+    let transferSourceOwner = "";
+    for (const ix of tx.transaction.message.instructions ?? []) {
+      const parsed = ix.parsed as
+        | {
+            type?: string;
+            info?: {
+              authority?: string;
+              multisigAuthority?: string;
+              source?: string;
+              mint?: string;
+            };
+          }
+        | undefined;
+      if (
+        (ix.program === "spl-token" ||
+          (typeof ix.programId === "string"
+            ? ix.programId
+            : ix.programId?.toBase58?.()) === TOKEN_PROGRAM_ID.toBase58()) &&
+        (parsed?.type === "transfer" || parsed?.type === "transferChecked") &&
+        parsed.info
+      ) {
+        if (parsed.info.mint && parsed.info.mint !== USDC_MINT) continue;
+        transferAuthority = parsed.info.authority || parsed.info.multisigAuthority || "";
+        if (parsed.info.source) {
+          const srcIdx = keyStrings.indexOf(parsed.info.source);
+          const preSrc =
+            srcIdx >= 0
+              ? preBalances.find((b) => b.accountIndex === srcIdx && b.mint === USDC_MINT)
+              : undefined;
+          if (preSrc?.owner) transferSourceOwner = preSrc.owner;
+        }
+        if (transferAuthority) break;
+      }
+    }
+
+    // Also identify any USDC balance sender (negative delta owner) if parsed instruction wasn't present
+    let usdcSenderOwner = transferSourceOwner;
+    if (!usdcSenderOwner) {
+      for (const pre of preBalances) {
+        if (pre.mint !== USDC_MINT || !pre.owner) continue;
+        const post = postBalances.find(
+          (p) => p.mint === USDC_MINT && p.owner === pre.owner
+        );
+        const preAmt = BigInt(pre.uiTokenAmount?.amount || "0");
+        const postAmt = BigInt(post?.uiTokenAmount?.amount || "0");
+        if (postAmt < preAmt) {
+          usdcSenderOwner = pre.owner;
+          break;
+        }
+      }
+    }
+
+    const effectivePayer = transferAuthority || usdcSenderOwner || feePayerWallet;
+    if (!effectivePayer) {
       return { ok: false, error: "Could not determine transaction payer from on-chain data." };
     }
-    if (params.expectedPayerWallet && payerWallet !== params.expectedPayerWallet) {
+
+    if (params.authorizedPayers) {
+      const authorityOk = params.authorizedPayers.has(effectivePayer);
+      const sourceOk = !usdcSenderOwner || params.authorizedPayers.has(usdcSenderOwner);
+      if (!authorityOk || !sourceOk) {
+        return {
+          ok: false,
+          error: `Unauthorized payer: transfer authority (${effectivePayer.slice(0, 8)}...) is not an accepted client or authorized third-party payer for this invoice.`,
+        };
+      }
+    } else if (params.expectedPayerWallet && effectivePayer !== params.expectedPayerWallet) {
       return {
         ok: false,
-        error: `Transaction payer (${payerWallet.slice(0, 8)}...) does not match authorized wallet.`,
+        error: `Transaction payer (${effectivePayer.slice(0, 8)}...) does not match authorized wallet.`,
       };
     }
 
@@ -267,8 +355,8 @@ export async function verifyOnChainUsdcPayment(params: {
       return total;
     };
 
-    const pre = sumForOwner(tx.meta.preTokenBalances);
-    const post = sumForOwner(tx.meta.postTokenBalances);
+    const pre = sumForOwner(preBalances);
+    const post = sumForOwner(postBalances);
     const delta = post - pre;
 
     if (delta <= BigInt(0)) {
@@ -288,7 +376,7 @@ export async function verifyOnChainUsdcPayment(params: {
 
     return {
       ok: true,
-      payerWallet,
+      payerWallet: effectivePayer,
       destinationWallet: params.expectedRecipientWallet,
       mint: USDC_MINT,
       amountBaseUnits: delta.toString(),
@@ -303,6 +391,205 @@ export async function verifyOnChainUsdcPayment(params: {
           : "Failed to verify Solana transaction on RPC.",
     };
   }
+}
+
+export async function broadcastSignedEscrowTx(serializedTx: Uint8Array): Promise<string> {
+  if (process.env.VITEST === "true" || process.env.NODE_ENV === "test") {
+    throw new Error("Real Solana transaction broadcast is hard-blocked in test environment.");
+  }
+  const conn = getServerConnection();
+  return conn.sendRawTransaction(serializedTx, { skipPreflight: false });
+}
+
+export async function buildSignedLateFeeUsdcTx(params: {
+  vault: EncryptedEscrowVault;
+  freelancerWallet: string;
+  amountBaseUnits: number;
+  invoiceId: string;
+  daysLate: number;
+  delayVisibility: "public" | "private";
+}): Promise<SignedPayoutPayload> {
+  if (params.amountBaseUnits <= 0) {
+    throw new Error("Invalid late fee base-unit amount.");
+  }
+  const conn = getServerConnection();
+  const escrowKp = decryptEscrowKeypair(params.vault);
+  const recipient = new PublicKey(params.freelancerWallet);
+  const usdcMint = new PublicKey(USDC_MINT);
+
+  const balances = await getEscrowBalancesStrict(escrowKp.publicKey.toBase58(), conn);
+  const availableBaseUnits = Math.floor(balances.usdc * 1e6);
+  if (availableBaseUnits <= 0) {
+    throw new Error("Escrow vault has 0 USDC available for late-fee release.");
+  }
+  if (balances.sol < 0.0002) {
+    throw new Error("Escrow vault needs a tiny SOL gas stipend (~0.002 SOL) to sign the USDC transfer.");
+  }
+
+  const sendBaseUnits = Math.min(params.amountBaseUnits, availableBaseUnits);
+  const sendUsdc = Number((sendBaseUnits / 1e6).toFixed(6));
+  const sourceAta = deriveAta(escrowKp.publicKey, usdcMint);
+  const destAta = deriveAta(recipient, usdcMint);
+
+  const tx = new Transaction();
+  tx.add(buildCreateAtaIdempotentIx(escrowKp.publicKey, destAta, recipient, usdcMint));
+  tx.add(buildSplTransferIx(sourceAta, destAta, escrowKp.publicKey, BigInt(sendBaseUnits)));
+
+  if (params.delayVisibility === "public") {
+    const memoText = `LateGuard|${params.invoiceId}|LATE_FEE_RELEASED|${params.daysLate}d_late|$${sendUsdc.toFixed(2)}_USDC`;
+    tx.add(
+      new TransactionInstruction({
+        keys: [{ pubkey: escrowKp.publicKey, isSigner: true, isWritable: false }],
+        programId: new PublicKey(SOL_MEMO_PROGRAM_ID),
+        data: Buffer.from(memoText, "utf8"),
+      })
+    );
+  }
+
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+  tx.recentBlockhash = blockhash;
+  tx.feePayer = escrowKp.publicKey;
+  tx.sign(escrowKp);
+
+  const serializedTx = tx.serialize();
+  const txSig = tx.signature ? bs58.encode(tx.signature) : "";
+  return {
+    txSig,
+    blockhash,
+    lastValidBlockHeight,
+    serializedTx,
+    amountBaseUnits: sendBaseUnits,
+    amountUsdc: sendUsdc,
+    destinationWallet: params.freelancerWallet,
+  };
+}
+
+export async function buildSignedSettlementReleaseTx(params: {
+  vault: EncryptedEscrowVault;
+  freelancerWallet: string;
+  invoiceId: string;
+}): Promise<SignedPayoutPayload> {
+  const conn = getServerConnection();
+  const escrowKp = decryptEscrowKeypair(params.vault);
+  const freelancerPk = new PublicKey(params.freelancerWallet);
+  const usdcMint = new PublicKey(USDC_MINT);
+
+  const balances = await getEscrowBalancesStrict(escrowKp.publicKey.toBase58(), conn);
+  const rawBaseUnits = Math.floor(balances.usdc * 1e6);
+  if (rawBaseUnits <= 0 || balances.sol < 0.0002) {
+    throw new Error("No releasable USDC deposit in Escrow Vault.");
+  }
+
+  const sourceAta = deriveAta(escrowKp.publicKey, usdcMint);
+  const destAta = deriveAta(freelancerPk, usdcMint);
+
+  const tx = new Transaction();
+  tx.add(buildCreateAtaIdempotentIx(escrowKp.publicKey, destAta, freelancerPk, usdcMint));
+  tx.add(buildSplTransferIx(sourceAta, destAta, escrowKp.publicKey, BigInt(rawBaseUnits)));
+  tx.add(
+    new TransactionInstruction({
+      keys: [{ pubkey: escrowKp.publicKey, isSigner: true, isWritable: false }],
+      programId: new PublicKey(SOL_MEMO_PROGRAM_ID),
+      data: Buffer.from(`LateGuard|${params.invoiceId}|ESCROW_RELEASED_ON_SETTLEMENT`, "utf8"),
+    })
+  );
+
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+  tx.recentBlockhash = blockhash;
+  tx.feePayer = escrowKp.publicKey;
+  tx.sign(escrowKp);
+
+  const serializedTx = tx.serialize();
+  const txSig = tx.signature ? bs58.encode(tx.signature) : "";
+  return {
+    txSig,
+    blockhash,
+    lastValidBlockHeight,
+    serializedTx,
+    amountBaseUnits: rawBaseUnits,
+    amountUsdc: Number((rawBaseUnits / 1e6).toFixed(6)),
+    destinationWallet: params.freelancerWallet,
+  };
+}
+
+export async function buildSignedRefundTx(params: {
+  vault: EncryptedEscrowVault;
+  clientWallet: string;
+  invoiceId: string;
+}): Promise<SignedPayoutPayload> {
+  const conn = getServerConnection();
+  const escrowKp = decryptEscrowKeypair(params.vault);
+  const clientPk = new PublicKey(params.clientWallet);
+  const usdcMint = new PublicKey(USDC_MINT);
+
+  const balances = await getEscrowBalancesStrict(escrowKp.publicKey.toBase58(), conn);
+  const lamports = await conn.getBalance(escrowKp.publicKey, "confirmed");
+  const destAta = deriveAta(clientPk, usdcMint);
+  let needsAtaRent = false;
+  if (balances.usdc > 0) {
+    const ataInfo = await conn.getAccountInfo(destAta, "confirmed");
+    needsAtaRent = !ataInfo;
+  }
+  const ataRentLamports = needsAtaRent ? 2_050_000 : 0;
+  const feeBuffer = 25_000 + ataRentLamports;
+
+  if (balances.usdc <= 0 && lamports <= feeBuffer) {
+    throw new Error("Escrow vault has no locked funds to refund.");
+  }
+  if (balances.usdc > 0 && lamports < feeBuffer) {
+    throw new Error(
+      `Escrow vault SOL (${(lamports / LAMPORTS_PER_SOL).toFixed(5)} SOL) is below required fee${
+        needsAtaRent ? " + recipient USDC ATA rent (~0.00208 SOL)" : ""
+      }. Top up escrow gas before refunding.`
+    );
+  }
+
+  const tx = new Transaction();
+  const rawBaseUnits = Math.floor(balances.usdc * 1e6);
+  if (rawBaseUnits > 0) {
+    const sourceAta = deriveAta(escrowKp.publicKey, usdcMint);
+    if (needsAtaRent) {
+      tx.add(buildCreateAtaIdempotentIx(escrowKp.publicKey, destAta, clientPk, usdcMint));
+    }
+    tx.add(buildSplTransferIx(sourceAta, destAta, escrowKp.publicKey, BigInt(rawBaseUnits)));
+  }
+
+  const refundLamports = Math.max(0, lamports - feeBuffer);
+  if (refundLamports > 5000) {
+    tx.add(
+      SystemProgram.transfer({
+        fromPubkey: escrowKp.publicKey,
+        toPubkey: clientPk,
+        lamports: refundLamports,
+      })
+    );
+  }
+
+  tx.add(
+    new TransactionInstruction({
+      keys: [{ pubkey: escrowKp.publicKey, isSigner: true, isWritable: false }],
+      programId: new PublicKey(SOL_MEMO_PROGRAM_ID),
+      data: Buffer.from(`LateGuard|${params.invoiceId}|ESCROW_REFUNDED`, "utf8"),
+    })
+  );
+
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+  tx.recentBlockhash = blockhash;
+  tx.feePayer = escrowKp.publicKey;
+  tx.sign(escrowKp);
+
+  const serializedTx = tx.serialize();
+  const txSig = tx.signature ? bs58.encode(tx.signature) : "";
+  return {
+    txSig,
+    blockhash,
+    lastValidBlockHeight,
+    serializedTx,
+    amountBaseUnits: rawBaseUnits,
+    amountUsdc: Number((rawBaseUnits / 1e6).toFixed(6)),
+    amountSol: Number((refundLamports / LAMPORTS_PER_SOL).toFixed(6)),
+    destinationWallet: params.clientWallet,
+  };
 }
 
 export async function confirmSubmittedEscrowTx(params: {

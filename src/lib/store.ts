@@ -6,14 +6,18 @@ import { createEncryptedEscrowVault, type EncryptedEscrowVault } from "./escrow-
 
 export interface PayoutAttempt {
   id: string;
+  /** Stable idempotency key for a specific obligation (e.g. latefee:INV:tier5, settle-escrow:INV, cancel-refund:INV) */
+  operationId: string;
   kind: "late_fee_release" | "settlement_escrow_release" | "cancel_refund";
-  status: "submitted" | "confirmed" | "failed" | "expired" | "outcome_unknown";
+  status: "pending_submit" | "submitted" | "confirmed" | "failed" | "expired" | "outcome_unknown";
   txSig?: string;
   blockhash?: string;
   lastValidBlockHeight?: number;
+  amountBaseUnits: string;
   amountUsdc: number;
   amountSol?: number;
   destinationWallet: string;
+  appliedToLedger: boolean;
   createdAtIso: string;
   updatedAtIso: string;
   error?: string;
@@ -74,6 +78,8 @@ export interface StoredInvoice {
   depositReceipt?: VerifiedPaymentReceipt;
   clientAcceptedAtIso?: string;
   clientAcceptedWallet?: string;
+  /** Explicitly authorized third-party payer wallets stored server-side (managed by freelancer or accepted client) */
+  authorizedThirdPartyPayers?: string[];
   workDelivered: boolean;
   deliveredAtIso?: string;
   deliveryNote?: string;
@@ -90,7 +96,7 @@ export interface StoredInvoice {
   lateFeeReleasedSol?: number;
   payoutLedger?: PayoutAttempt[];
   delayRecord?: DelayRecord;
-  status: "pending" | "settlement_pending_escrow" | "settled" | "cancelled";
+  status: "pending" | "refund_pending" | "settlement_pending_escrow" | "settled" | "cancelled";
   cancelledAtIso?: string;
   refundTxSig?: string;
   settledAtIso?: string;
@@ -100,6 +106,57 @@ export interface StoredInvoice {
   settlementReceipt?: VerifiedPaymentReceipt;
   escrowSettlementTxSig?: string;
   memoAttestation?: string;
+}
+
+export function getConfirmedLedgerBaseUnits(inv: Pick<
+  StoredInvoice,
+  "depositReceipt" | "verifiedDepositUsdc" | "payoutLedger" | "lateFeeReleasedUsd"
+>): { confirmedDepositBaseUnits: number; confirmedLateFeePaidBaseUnits: number } {
+  const confirmedDepositBaseUnits = inv.depositReceipt?.amountBaseUnits
+    ? Math.max(0, Number(inv.depositReceipt.amountBaseUnits))
+    : typeof inv.verifiedDepositUsdc === "number" && Number.isFinite(inv.verifiedDepositUsdc)
+      ? Math.max(0, Math.round(inv.verifiedDepositUsdc * 1_000_000))
+      : 0;
+
+  const confirmedPayoutEntries = (inv.payoutLedger ?? []).filter(
+    (p) => p.kind === "late_fee_release" && p.status === "confirmed"
+  );
+  const confirmedLateFeePaidBaseUnits =
+    confirmedPayoutEntries.length > 0
+      ? confirmedPayoutEntries.reduce(
+          (sum, p) =>
+            sum +
+            (p.amountBaseUnits
+              ? Math.max(0, Number(p.amountBaseUnits))
+              : Math.round(p.amountUsdc * 1_000_000)),
+          0
+        )
+      : typeof inv.lateFeeReleasedUsd === "number" && Number.isFinite(inv.lateFeeReleasedUsd)
+        ? Math.max(0, Math.round(inv.lateFeeReleasedUsd * 1_000_000))
+        : 0;
+
+  return { confirmedDepositBaseUnits, confirmedLateFeePaidBaseUnits };
+}
+
+/**
+ * Resolves the server-authoritative set of wallets permitted to fund or settle this invoice:
+ * - clientAcceptedWallet (client who cryptographically accepted terms)
+ * - verifiedFundingWallet (verified on-chain payer who funded escrow)
+ * - authorizedThirdPartyPayers (explicitly authorized third-party payers stored server-side)
+ */
+export function resolveAuthorizedPayers(
+  inv: Pick<
+    StoredInvoice,
+    "clientAcceptedWallet" | "verifiedFundingWallet" | "authorizedThirdPartyPayers"
+  >
+): Set<string> {
+  const allowed = new Set<string>();
+  if (inv.clientAcceptedWallet) allowed.add(inv.clientAcceptedWallet);
+  if (inv.verifiedFundingWallet) allowed.add(inv.verifiedFundingWallet);
+  for (const p of inv.authorizedThirdPartyPayers ?? []) {
+    if (p && p.trim()) allowed.add(p.trim());
+  }
+  return allowed;
 }
 
 export const DISPUTE_WINDOW_HOURS = 72;
@@ -323,6 +380,19 @@ export async function recordPayoutAttempt(
   return inv;
 }
 
+export async function addAuthorizedThirdPartyPayer(
+  invoiceId: string,
+  payerWallet: string
+): Promise<StoredInvoice | undefined> {
+  const inv = await loadInvoiceFromCloud(invoiceId);
+  if (!inv || inv.status !== "pending") return undefined;
+  const set = new Set(inv.authorizedThirdPartyPayers ?? []);
+  set.add(payerWallet);
+  inv.authorizedThirdPartyPayers = Array.from(set);
+  await saveInvoiceToCloud(inv);
+  return inv;
+}
+
 export async function recordClientAcceptance(
   invoiceId: string,
   clientWallet: string
@@ -331,7 +401,10 @@ export async function recordClientAcceptance(
   if (!inv || inv.status !== "pending") return undefined;
   inv.clientAcceptedAtIso = new Date().toISOString();
   inv.clientAcceptedWallet = clientWallet;
-  if (!inv.clientWallet) inv.clientWallet = clientWallet;
+  // Never overwrite an already-bound verifiedFundingWallet
+  if (!inv.verifiedFundingWallet && !inv.clientWallet) {
+    inv.clientWallet = clientWallet;
+  }
   await saveInvoiceToCloud(inv);
   return inv;
 }
@@ -411,9 +484,15 @@ function writeLocalDisk() {
 }
 
 export async function saveInvoiceToCloud(inv: StoredInvoice): Promise<void> {
+  const redis = getRedisConfig();
+  if (redis) {
+    const res = await redisCommand(["HSET", REDIS_HASH_KEY, inv.id, JSON.stringify(inv)]);
+    if (res === null) {
+      throw new Error("Durable Redis storage write failed — aborting to prevent inconsistent state.");
+    }
+  }
   getStore().set(inv.id, inv);
   writeLocalDisk();
-  await redisCommand(["HSET", REDIS_HASH_KEY, inv.id, JSON.stringify(inv)]);
 }
 
 export async function loadInvoiceFromCloud(id: string): Promise<StoredInvoice | undefined> {
@@ -537,7 +616,10 @@ export async function toggleDispute(
     inv.disputeExpiresAtIso = expiresAtIso;
     inv.disputeUsed = true;
     inv.disputeReason = cleanReason;
-    if (params.clientWallet) inv.clientWallet = params.clientWallet;
+    // Never overwrite an existing verified funding binding
+    if (params.clientWallet && !inv.verifiedFundingWallet && !inv.clientWallet) {
+      inv.clientWallet = params.clientWallet;
+    }
     inv.disputeHistory = [
       ...(inv.disputeHistory ?? []),
       {
@@ -596,7 +678,10 @@ export async function settleInvoice(
   inv.settledAmountUsd = params.amountUsd;
   inv.memoAttestation = params.memoAttestation;
   if (params.settlementReceipt) inv.settlementReceipt = params.settlementReceipt;
-  if (params.clientWallet) inv.clientWallet = params.clientWallet;
+  // Never overwrite an already-bound verifiedFundingWallet / clientWallet
+  if (params.clientWallet && !inv.verifiedFundingWallet && !inv.clientWallet) {
+    inv.clientWallet = params.clientWallet;
+  }
   if (params.escrowSettlementTxSig) inv.escrowSettlementTxSig = params.escrowSettlementTxSig;
   await saveInvoiceToCloud(inv);
   return inv;
@@ -623,9 +708,14 @@ export async function lockGoodFaithDeposit(
     inv.verifiedDepositUsdc = Number(
       ((inv.verifiedDepositUsdc ?? 0) + params.receipt.amountUsdc).toFixed(6)
     );
-    inv.verifiedFundingWallet = params.receipt.payerWallet;
-    inv.clientWallet = params.receipt.payerWallet;
-  } else if (params.clientWallet) {
+    // Bind verifiedFundingWallet immutably on first verified funding receipt
+    if (!inv.verifiedFundingWallet) {
+      inv.verifiedFundingWallet = params.receipt.payerWallet;
+    }
+    if (!inv.clientWallet) {
+      inv.clientWallet = inv.verifiedFundingWallet;
+    }
+  } else if (params.clientWallet && !inv.verifiedFundingWallet && !inv.clientWallet) {
     inv.clientWallet = params.clientWallet;
   }
   await saveInvoiceToCloud(inv);

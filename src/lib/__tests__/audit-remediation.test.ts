@@ -24,12 +24,46 @@ function makeMockParsedTx(opts: {
   memo?: string;
   err?: unknown;
 }): RpcVerifyConnectionLike {
+  const sourceTokenAccount = Keypair.generate().publicKey.toBase58();
+  const destTokenAccount = Keypair.generate().publicKey.toBase58();
+  const pre = BigInt(opts.preBaseUnits ?? "0");
+  const post = BigInt(opts.postBaseUnits);
+  const transferAmount = post > pre ? (post - pre).toString() : "0";
+  const instructions: Array<{
+    program?: string;
+    programId?: string | { toBase58(): string };
+    parsed?: unknown;
+  }> = [
+    {
+      program: "spl-token",
+      parsed: {
+        type: "transferChecked",
+        info: {
+          authority: opts.payer,
+          source: sourceTokenAccount,
+          destination: destTokenAccount,
+          mint: opts.mint ?? USDC_MINT,
+          tokenAmount: { amount: transferAmount },
+        },
+      },
+    },
+  ];
+  if (opts.memo) {
+    instructions.push({ program: "spl-memo", programId: SOL_MEMO_PROGRAM_ID, parsed: opts.memo });
+  }
   return {
     getParsedTransaction: async () => ({
       meta: {
         err: opts.err ?? null,
         preTokenBalances: [
           {
+            accountIndex: 1,
+            owner: opts.payer,
+            mint: opts.mint ?? USDC_MINT,
+            uiTokenAmount: { amount: "500000000" },
+          },
+          {
+            accountIndex: 2,
             owner: opts.recipient,
             mint: opts.mint ?? USDC_MINT,
             uiTokenAmount: { amount: opts.preBaseUnits ?? "0" },
@@ -37,6 +71,13 @@ function makeMockParsedTx(opts: {
         ],
         postTokenBalances: [
           {
+            accountIndex: 1,
+            owner: opts.payer,
+            mint: opts.mint ?? USDC_MINT,
+            uiTokenAmount: { amount: (BigInt(500_000_000) - BigInt(transferAmount)).toString() },
+          },
+          {
+            accountIndex: 2,
             owner: opts.recipient,
             mint: opts.mint ?? USDC_MINT,
             uiTokenAmount: { amount: opts.postBaseUnits },
@@ -46,10 +87,12 @@ function makeMockParsedTx(opts: {
       },
       transaction: {
         message: {
-          accountKeys: [{ pubkey: opts.payer, signer: true }],
-          instructions: opts.memo
-            ? [{ program: "spl-memo", programId: SOL_MEMO_PROGRAM_ID, parsed: opts.memo }]
-            : [],
+          accountKeys: [
+            { pubkey: opts.payer, signer: true },
+            { pubkey: sourceTokenAccount, signer: false },
+            { pubkey: destTokenAccount, signer: false },
+          ],
+          instructions,
         },
       },
     }),
@@ -71,7 +114,7 @@ describe("LateGuard Audit Remediation Regressions (Offline Mocked RPC)", () => {
       invoiceId,
       expectedRecipientWallet: recipient,
       expectedMinBaseUnits: BigInt(100_000_000),
-      expectedPayerWallet: payer,
+      authorizedPayers: new Set([payer]),
       connection: makeMockParsedTx({
         payer,
         recipient,
@@ -91,6 +134,7 @@ describe("LateGuard Audit Remediation Regressions (Offline Mocked RPC)", () => {
       invoiceId,
       expectedRecipientWallet: recipient,
       expectedMinBaseUnits: BigInt(100_000_000),
+      authorizedPayers: new Set([payer]),
       connection: makeMockParsedTx({
         payer,
         recipient,
@@ -106,6 +150,7 @@ describe("LateGuard Audit Remediation Regressions (Offline Mocked RPC)", () => {
       invoiceId,
       expectedRecipientWallet: recipient,
       expectedMinBaseUnits: BigInt(100_000_000),
+      authorizedPayers: new Set([payer]),
       connection: makeMockParsedTx({
         payer,
         recipient: wrongRecipient,
@@ -121,6 +166,7 @@ describe("LateGuard Audit Remediation Regressions (Offline Mocked RPC)", () => {
       invoiceId,
       expectedRecipientWallet: recipient,
       expectedMinBaseUnits: BigInt(100_000_000),
+      authorizedPayers: new Set([payer]),
       connection: makeMockParsedTx({
         payer,
         recipient,
@@ -197,22 +243,29 @@ describe("LateGuard Audit Remediation Regressions (Offline Mocked RPC)", () => {
     ).rejects.toThrow("503 RPC unavailable");
   });
 
-  it("credits only actual remaining verified escrow collateral in netDueUsd after partial deposit or late-fee slashing", () => {
-    // $1,000 invoice, 10% deposit ($100), 10d overdue (+5% = $50 late fee)
-    // Suppose $50 was already slashed from escrow -> only $50 verified USDC remains in escrow!
+  it("credits late fees paid from escrow separately from remaining escrow without double-charging", () => {
+    // $1,000 invoice, $100 deposit, $50 accrued late fee.
+    // Escrow has already paid that $50 to the freelancer, leaving $50 in escrow.
+    // Client owes $950 at settlement; after the remaining $50 releases, freelancer receives $1,050 total.
     const val = computeInvoiceValuation({
       principalUsd: 1000,
       dueDateIso: new Date(Date.now() - 10 * 86_400_000).toISOString(),
       tiers: DEFAULT_LATE_FEE_TIERS,
       goodFaithDepositPct: 10,
       depositLocked: true,
-      verifiedRemainingEscrowUsdc: 50,
+      confirmedDepositBaseUnits: 100_000_000,
+      confirmedLateFeePaidBaseUnits: 50_000_000,
       status: "pending",
       liveFxRate: 1500,
     });
     expect(val.lateFeeUsd).toBe(50);
+    expect(val.lateFeePaidUsd).toBe(50);
     expect(val.depositUsd).toBe(50);
-    expect(val.netDueUsd).toBe(1000); // $1000 + $50 - $50 remaining escrow = $1000 (not double-credited!)
+    expect(val.remainingEscrowBaseUnits).toBe(50_000_000);
+    expect(val.netDueBaseUnits).toBe(950_000_000);
+    expect(val.netDueUsd).toBe(950);
+    // Total received by freelancer = $50 (late fee paid from escrow) + $950 (settlement) + $50 (remaining escrow) = $1,050
+    expect(val.lateFeePaidUsd + val.netDueUsd + val.depositUsd).toBe(1050);
   });
 
   it("redacts clientEmail, deliverables, and dispute notes from public ledger summaries and generates collision-resistant IDs", async () => {

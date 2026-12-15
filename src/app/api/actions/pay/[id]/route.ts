@@ -10,7 +10,12 @@ import {
 import { SOL_MEMO_PROGRAM_ID, USDC_MINT } from "@/lib/catalog";
 import { fetchFiatAndTokenPrices } from "@/lib/coingecko";
 import { computeInvoiceValuation } from "@/lib/late-fee";
-import { isDisputePauseActive, loadInvoiceFromCloud } from "@/lib/store";
+import {
+  getConfirmedLedgerBaseUnits,
+  isDisputePauseActive,
+  loadInvoiceFromCloud,
+  resolveAuthorizedPayers,
+} from "@/lib/store";
 
 const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const ASSOCIATED_TOKEN_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
@@ -98,10 +103,8 @@ export async function GET(
     );
   }
 
-  const verifiedRemainingEscrowUsdc =
-    typeof inv.verifiedDepositUsdc === "number"
-      ? Math.max(0, inv.verifiedDepositUsdc - (inv.lateFeeReleasedUsd ?? 0))
-      : undefined;
+  const { confirmedDepositBaseUnits, confirmedLateFeePaidBaseUnits } =
+    getConfirmedLedgerBaseUnits(inv);
 
   const val = computeInvoiceValuation({
     principalUsd: inv.principalUsd,
@@ -109,8 +112,9 @@ export async function GET(
     tiers: inv.tiers,
     goodFaithDepositPct: inv.goodFaithDepositPct,
     depositLocked: inv.depositLocked,
-    verifiedRemainingEscrowUsdc,
-    status: inv.status === "settled" ? "settled" : "pending",
+    confirmedDepositBaseUnits: inv.depositLocked ? confirmedDepositBaseUnits : 0,
+    confirmedLateFeePaidBaseUnits,
+    status: inv.status,
     settledAtIso: inv.settledAtIso,
     liveFxRate: prices.usdToFiat,
   });
@@ -199,11 +203,29 @@ export async function POST(
     );
   }
 
+  // Enforce server-side payer authorization on Blink payment path as well
+  const authorizedPayers = resolveAuthorizedPayers(inv);
+  if (authorizedPayers.size === 0) {
+    return NextResponse.json(
+      {
+        error:
+          "PAYER_AUTHORIZATION_REQUIRED: Client must accept invoice terms (or authorize a payer) before paying via Blink.",
+      },
+      { status: 403, headers: ACTION_HEADERS }
+    );
+  }
+  if (!authorizedPayers.has(payerPk.toBase58())) {
+    return NextResponse.json(
+      {
+        error: `PAYER_NOT_AUTHORIZED: Wallet ${payerPk.toBase58().slice(0, 8)}... is not an accepted client or authorized third-party payer for ${inv.id}.`,
+      },
+      { status: 403, headers: ACTION_HEADERS }
+    );
+  }
+
   const mode = req.nextUrl.searchParams.get("mode") === "deposit" ? "deposit" : "full";
-  const verifiedRemainingEscrowUsdc =
-    typeof inv.verifiedDepositUsdc === "number"
-      ? Math.max(0, inv.verifiedDepositUsdc - (inv.lateFeeReleasedUsd ?? 0))
-      : undefined;
+  const { confirmedDepositBaseUnits, confirmedLateFeePaidBaseUnits } =
+    getConfirmedLedgerBaseUnits(inv);
 
   const val = computeInvoiceValuation({
     principalUsd: inv.principalUsd,
@@ -211,8 +233,9 @@ export async function POST(
     tiers: inv.tiers,
     goodFaithDepositPct: inv.goodFaithDepositPct,
     depositLocked: inv.depositLocked,
-    verifiedRemainingEscrowUsdc,
-    status: "pending",
+    confirmedDepositBaseUnits: inv.depositLocked ? confirmedDepositBaseUnits : 0,
+    confirmedLateFeePaidBaseUnits,
+    status: inv.status,
     liveFxRate: 1,
   });
 
@@ -222,18 +245,18 @@ export async function POST(
   let message = "";
 
   if (mode === "deposit") {
-    const depositUsd = Number(((inv.principalUsd * inv.goodFaithDepositPct) / 100).toFixed(2));
-    if (depositUsd <= 0) {
+    const depositBaseUnits = Math.round((val.principalBaseUnits * inv.goodFaithDepositPct) / 100);
+    if (depositBaseUnits <= 0) {
       return NextResponse.json(
         { error: "This invoice has no good-faith deposit configured." },
         { status: 400, headers: ACTION_HEADERS }
       );
     }
+    const depositUsd = Number((depositBaseUnits / 1e6).toFixed(2));
     const escrowPk = new PublicKey(inv.escrowVault.publicKey);
     const destAta = deriveAta(escrowPk, usdcMint);
-    const rawUsdc = BigInt(Math.max(1, Math.round(depositUsd * 1e6)));
     tx.add(buildCreateAtaIdempotentIx(payerPk, destAta, escrowPk, usdcMint));
-    tx.add(buildSplTransferIx(sourceAta, destAta, payerPk, rawUsdc));
+    tx.add(buildSplTransferIx(sourceAta, destAta, payerPk, BigInt(depositBaseUnits)));
     tx.add(
       SystemProgram.transfer({
         fromPubkey: payerPk,
@@ -252,7 +275,7 @@ export async function POST(
   } else {
     const freelancerPk = new PublicKey(inv.freelancerWallet);
     const destAta = deriveAta(freelancerPk, usdcMint);
-    const rawUsdc = BigInt(Math.max(1, Math.round(val.netDueUsd * 1e6)));
+    const rawUsdc = BigInt(Math.max(1, val.netDueBaseUnits));
     const memoText = `LateGuard|${inv.id}|${
       val.daysLate === 0 ? "FAST_PAYER" : `LATE_${val.daysLate}D`
     }|$${val.netDueUsd.toFixed(2)}_USDC`;

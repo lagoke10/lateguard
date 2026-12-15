@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchDueDateFxRate, fetchFiatAndTokenPrices } from "@/lib/coingecko";
 import { computeInvoiceValuation, DEFAULT_LATE_FEE_TIERS, type LateFeeTier } from "@/lib/late-fee";
-import { createInvoice, listInvoicesFromCloud, toPublicInvoice, toPublicLedgerSummary } from "@/lib/store";
+import {
+  createInvoice,
+  getConfirmedLedgerBaseUnits,
+  listInvoicesFromCloud,
+  toPublicInvoice,
+  toPublicLedgerSummary,
+} from "@/lib/store";
 
 export async function GET() {
   try {
@@ -19,18 +25,17 @@ export async function GET() {
     const enriched = await Promise.all(
       invoices.map(async (inv) => {
         const prices = priceMap.get(inv.freelancerCurrency)!;
-        const verifiedRemainingEscrowUsdc =
-          typeof inv.verifiedDepositUsdc === "number"
-            ? Math.max(0, inv.verifiedDepositUsdc - (inv.lateFeeReleasedUsd ?? 0))
-            : undefined;
+        const { confirmedDepositBaseUnits, confirmedLateFeePaidBaseUnits } =
+          getConfirmedLedgerBaseUnits(inv);
         const tempVal = computeInvoiceValuation({
           principalUsd: inv.principalUsd,
           dueDateIso: inv.dueDateIso,
           tiers: inv.tiers,
           goodFaithDepositPct: inv.goodFaithDepositPct,
           depositLocked: inv.depositLocked,
-          verifiedRemainingEscrowUsdc,
-          status: inv.status === "settled" ? "settled" : "pending",
+          confirmedDepositBaseUnits: inv.depositLocked ? confirmedDepositBaseUnits : 0,
+          confirmedLateFeePaidBaseUnits,
+          status: inv.status,
           settledAtIso: inv.settledAtIso,
           liveFxRate: prices.usdToFiat,
         });
@@ -47,8 +52,9 @@ export async function GET() {
           tiers: inv.tiers,
           goodFaithDepositPct: inv.goodFaithDepositPct,
           depositLocked: inv.depositLocked,
-          verifiedRemainingEscrowUsdc,
-          status: inv.status === "settled" ? "settled" : "pending",
+          confirmedDepositBaseUnits: inv.depositLocked ? confirmedDepositBaseUnits : 0,
+          confirmedLateFeePaidBaseUnits,
+          status: inv.status,
           settledAtIso: inv.settledAtIso,
           liveFxRate: prices.usdToFiat,
           dueDateFxRate,

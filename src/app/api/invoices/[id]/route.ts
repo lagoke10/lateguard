@@ -1,23 +1,29 @@
 import { NextRequest, NextResponse } from "next/server";
+import { PublicKey } from "@solana/web3.js";
 import { evaluateInvoiceLateFeeRelease } from "@/lib/auto-release-worker";
 import { fetchDueDateFxRate, fetchFiatAndTokenPrices } from "@/lib/coingecko";
 import {
+  broadcastSignedEscrowTx,
+  buildSignedRefundTx,
+  buildSignedSettlementReleaseTx,
+  confirmSubmittedEscrowTx,
   getEscrowBalances,
   getEscrowBalancesStrict,
-  refundEscrowToClient,
-  releaseEscrowDepositOnSettlement,
   verifyOnChainUsdcPayment,
 } from "@/lib/escrow-vault";
 import { computeInvoiceValuation } from "@/lib/late-fee";
+import { executeRecoverableEscrowPayout } from "@/lib/payout-service";
 import {
+  addAuthorizedThirdPartyPayer,
   cancelInvoiceAndRecordRefund,
   canOpenDisputePause,
   claimVerifiedReceiptSig,
+  getConfirmedLedgerBaseUnits,
   loadInvoiceFromCloud,
   lockGoodFaithDeposit,
   markWorkDelivered,
   recordClientAcceptance,
-  recordPayoutAttempt,
+  resolveAuthorizedPayers,
   settleInvoice,
   toggleDispute,
   toPublicInvoice,
@@ -44,11 +50,8 @@ export async function GET(
     );
   }
 
-  const valStatus = inv.status === "settled" ? "settled" : "pending";
-  const verifiedRemainingEscrowUsdc =
-    typeof inv.verifiedDepositUsdc === "number"
-      ? Math.max(0, inv.verifiedDepositUsdc - (inv.lateFeeReleasedUsd ?? 0))
-      : undefined;
+  const { confirmedDepositBaseUnits, confirmedLateFeePaidBaseUnits } =
+    getConfirmedLedgerBaseUnits(inv);
 
   const initialVal = computeInvoiceValuation({
     principalUsd: inv.principalUsd,
@@ -56,8 +59,9 @@ export async function GET(
     tiers: inv.tiers,
     goodFaithDepositPct: inv.goodFaithDepositPct,
     depositLocked: inv.depositLocked,
-    verifiedRemainingEscrowUsdc,
-    status: valStatus,
+    confirmedDepositBaseUnits: inv.depositLocked ? confirmedDepositBaseUnits : 0,
+    confirmedLateFeePaidBaseUnits,
+    status: inv.status,
     settledAtIso: inv.settledAtIso,
     liveFxRate: prices.usdToFiat,
   });
@@ -76,8 +80,9 @@ export async function GET(
     tiers: inv.tiers,
     goodFaithDepositPct: inv.goodFaithDepositPct,
     depositLocked: inv.depositLocked,
-    verifiedRemainingEscrowUsdc,
-    status: valStatus,
+    confirmedDepositBaseUnits: inv.depositLocked ? confirmedDepositBaseUnits : 0,
+    confirmedLateFeePaidBaseUnits,
+    status: inv.status,
     settledAtIso: inv.settledAtIso,
     liveFxRate: prices.usdToFiat,
     dueDateFxRate,
@@ -88,6 +93,7 @@ export async function GET(
   const isParticipant = Boolean(
     sessionWallet &&
       (sessionWallet === inv.freelancerWallet ||
+        resolveAuthorizedPayers(inv).has(sessionWallet) ||
         (inv.clientWallet && sessionWallet === inv.clientWallet))
   );
 
@@ -115,6 +121,7 @@ export async function POST(
   const body = (await req.json()) as {
     action?:
       | "accept_terms"
+      | "authorize_payer"
       | "settle"
       | "lock_deposit"
       | "release_late_fee"
@@ -126,7 +133,9 @@ export async function POST(
     amountUsd?: number;
     amountUi?: number;
     asset?: "SOL" | "USDC";
+    /** Informational only — never used for authorization or refund destination binding. */
     clientWallet?: string;
+    payerWallet?: string;
     deliveryNote?: string;
     disputed?: boolean;
     disputeReason?: string;
@@ -150,10 +159,55 @@ export async function POST(
         { status: 403 }
       );
     }
+    if (inv.clientAcceptedWallet && inv.clientAcceptedWallet !== sessionWallet) {
+      return NextResponse.json(
+        { error: "Invoice terms were already accepted by a different client wallet." },
+        { status: 409 }
+      );
+    }
     const updated = await recordClientAcceptance(id, sessionWallet);
     return NextResponse.json({
       invoice: updated ? toPublicInvoice(updated, { includePrivateFields: true }) : null,
       message: `Client wallet ${sessionWallet.slice(0, 6)}... accepted invoice terms.`,
+    });
+  }
+
+  if (body.action === "authorize_payer") {
+    const sessionWallet = getVerifiedSessionWallet(req);
+    if (!sessionWallet) {
+      return NextResponse.json(
+        {
+          error: "WALLET_AUTH_REQUIRED",
+          message: "Verify ownership of the freelancer or accepted client wallet to authorize a third-party payer.",
+        },
+        { status: 401 }
+      );
+    }
+    const isAllowedAuthorizer =
+      sessionWallet === inv.freelancerWallet ||
+      (inv.clientAcceptedWallet && sessionWallet === inv.clientAcceptedWallet);
+    if (!isAllowedAuthorizer) {
+      return NextResponse.json(
+        { error: "Only the freelancer or accepted client can authorize a third-party payer." },
+        { status: 403 }
+      );
+    }
+    let canonicalPayer: string;
+    try {
+      canonicalPayer = new PublicKey(body.payerWallet?.trim() ?? "").toBase58();
+    } catch {
+      return NextResponse.json({ error: "Invalid third-party payer Solana wallet address." }, { status: 400 });
+    }
+    if (canonicalPayer === inv.freelancerWallet) {
+      return NextResponse.json(
+        { error: "Freelancer wallet cannot be registered as a third-party payer." },
+        { status: 400 }
+      );
+    }
+    const updated = await addAuthorizedThirdPartyPayer(id, canonicalPayer);
+    return NextResponse.json({
+      invoice: updated ? toPublicInvoice(updated, { includePrivateFields: true }) : null,
+      message: `Authorized third-party payer ${canonicalPayer.slice(0, 6)}... for ${inv.id}.`,
     });
   }
 
@@ -167,21 +221,37 @@ export async function POST(
         { status: 400 }
       );
     }
-    const expectedDepositUsd = Number(
-      ((inv.principalUsd * inv.goodFaithDepositPct) / 100).toFixed(2)
+
+    // Derive authorized payers strictly from server-side state (request body clientWallet is informational only)
+    const authorizedPayers = resolveAuthorizedPayers(inv);
+    if (authorizedPayers.size === 0) {
+      return NextResponse.json(
+        {
+          error:
+            "PAYER_AUTHORIZATION_REQUIRED: Client must accept invoice terms (or an authorized payer must be registered) before depositing.",
+        },
+        { status: 403 }
+      );
+    }
+
+    const expectedDepositBaseUnits = Math.round(
+      (Math.round(inv.principalUsd * 1_000_000) * inv.goodFaithDepositPct) / 100
     );
-    // Allow 0.5% tolerance (1 cent minimum) for rounding, while rejecting underpayments
-    const minBaseUnits = BigInt(Math.max(1, Math.floor(expectedDepositUsd * 1e6 * 0.995)));
+    const minBaseUnits = BigInt(Math.max(1, Math.floor(expectedDepositBaseUnits * 0.995)));
 
     const verified = await verifyOnChainUsdcPayment({
       txSig: body.txSig,
       invoiceId: inv.id,
       expectedRecipientWallet: inv.escrowVault.publicKey,
       expectedMinBaseUnits: minBaseUnits,
-      expectedPayerWallet: body.clientWallet?.trim() || undefined,
+      authorizedPayers,
     });
     if (!verified.ok) {
-      return NextResponse.json({ error: verified.error }, { status: 400 });
+      const status = verified.error.includes("PAYER_AUTHORIZATION_REQUIRED") ||
+        verified.error.includes("Unauthorized payer")
+        ? 403
+        : 400;
+      return NextResponse.json({ error: verified.error }, { status });
     }
 
     const claim = await claimVerifiedReceiptSig(body.txSig, inv.id);
@@ -198,7 +268,6 @@ export async function POST(
       txSig: body.txSig,
       asset: "USDC",
       amountUi: verified.amountUsdc,
-      clientWallet: verified.payerWallet,
       receipt: {
         txSig: body.txSig,
         kind: "deposit",
@@ -297,7 +366,20 @@ export async function POST(
       );
     }
 
-    // Fail closed on RPC balance outage so we NEVER cancel while escrow holds funds
+    // Fail closed immediately on funded/legacy invoices lacking an immutable verifiedFundingWallet binding
+    if (
+      (inv.depositLocked || (inv.verifiedDepositUsdc ?? 0) > 0) &&
+      (!inv.verifiedFundingWallet || inv.verifiedFundingWallet.length < 32)
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "REFUND_BINDING_MISSING: Escrow holds funds, but this legacy invoice has no verified on-chain funding receipt binding a refund destination. Manual verified recovery is required.",
+        },
+        { status: 400 }
+      );
+    }
+
     let balances;
     try {
       balances = await getEscrowBalancesStrict(inv.escrowVault.publicKey);
@@ -313,67 +395,70 @@ export async function POST(
       );
     }
 
-    let refundTxSig: string | undefined;
-    let refundNote = "Invoice cancelled cleanly (0 funds in escrow).";
-    // Refund destination is strictly bound to verified funding receipt / recorded client wallet (NEVER arbitrary body!)
-    const refundDest = inv.verifiedFundingWallet || inv.clientWallet;
-
-    if (balances.usdc > 0 || balances.sol > 0.001) {
-      if (!refundDest || refundDest.length < 32) {
-        return NextResponse.json(
-          {
-            error:
-              "Escrow holds locked funds, but no verified client funding wallet is recorded on this invoice.",
-          },
-          { status: 400 }
-        );
-      }
-
-      const attemptId = `refund-${inv.id}-${Date.now()}`;
-      const res = await refundEscrowToClient({
-        vault: inv.escrowVault,
-        clientWallet: refundDest,
-        invoiceId: inv.id,
+    if (balances.usdc <= 0 && balances.sol <= 0.001) {
+      const updated = await cancelInvoiceAndRecordRefund(id);
+      return NextResponse.json({
+        invoice: updated ? toPublicInvoice(updated, { includePrivateFields: true }) : null,
+        message: "Invoice cancelled cleanly (0 funds in escrow).",
       });
-
-      await recordPayoutAttempt(inv.id, {
-        id: attemptId,
-        kind: "cancel_refund",
-        status: res.status,
-        txSig: res.txSig,
-        blockhash: res.blockhash,
-        lastValidBlockHeight: res.lastValidBlockHeight,
-        amountUsdc: res.refundedUsdc,
-        amountSol: res.refundedSol,
-        destinationWallet: refundDest,
-        createdAtIso: new Date().toISOString(),
-        updatedAtIso: new Date().toISOString(),
-        error: res.error,
-      });
-
-      if (res.status !== "confirmed") {
-        return NextResponse.json(
-          {
-            error:
-              res.error ||
-              `Refund tx (${res.txSig.slice(0, 10)}...) is ${res.status}; invoice remains open until confirmed or reconciled.`,
-            refundTxSig: res.txSig,
-            payoutStatus: res.status,
-          },
-          { status: 202 }
-        );
-      }
-
-      refundTxSig = res.txSig;
-      refundNote = `Invoice cancelled & confirmed refund of $${res.refundedUsdc.toFixed(2)} USDC + ${res.refundedSol.toFixed(4)} SOL to ${refundDest.slice(0, 6)}... (${res.txSig.slice(0, 10)}...).`;
     }
 
-    const updated = await cancelInvoiceAndRecordRefund(id, refundTxSig);
-    return NextResponse.json({
-      invoice: updated ? toPublicInvoice(updated, { includePrivateFields: true }) : null,
-      refundTxSig,
-      message: refundNote,
+    // Refund destination is strictly bound to verifiedFundingWallet (safe fail-closed for legacy invoices without verified binding!)
+    const refundDest = inv.verifiedFundingWallet;
+    if (!refundDest || refundDest.length < 32) {
+      return NextResponse.json(
+        {
+          error:
+            "REFUND_BINDING_MISSING: Escrow holds funds, but this legacy invoice has no verified on-chain funding receipt binding a refund destination. Manual verified recovery is required.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const payoutRes = await executeRecoverableEscrowPayout({
+      invoiceId: inv.id,
+      operationId: `cancel-refund:${inv.id}`,
+      kind: "cancel_refund",
+      chain: {
+        buildAndSign: (freshInv) =>
+          buildSignedRefundTx({
+            vault: freshInv.escrowVault,
+            clientWallet: refundDest,
+            invoiceId: freshInv.id,
+          }),
+        broadcast: broadcastSignedEscrowTx,
+        confirm: (p) =>
+          confirmSubmittedEscrowTx({
+            txSig: p.txSig,
+            lastValidBlockHeight: p.lastValidBlockHeight,
+          }),
+      },
     });
+
+    const refreshed = await loadInvoiceFromCloud(id);
+    if (payoutRes.status === "confirmed" || payoutRes.status === "already_applied") {
+      return NextResponse.json({
+        invoice: refreshed ? toPublicInvoice(refreshed, { includePrivateFields: true }) : null,
+        refundTxSig: payoutRes.txSig,
+        message: payoutRes.message,
+      });
+    }
+
+    const httpStatus =
+      payoutRes.status === "outcome_unknown" || payoutRes.status === "locked"
+        ? 202
+        : payoutRes.status === "storage_error"
+          ? 503
+          : 400;
+    return NextResponse.json(
+      {
+        error: payoutRes.message,
+        refundTxSig: payoutRes.txSig,
+        payoutStatus: payoutRes.status,
+        invoice: refreshed ? toPublicInvoice(refreshed, { includePrivateFields: true }) : null,
+      },
+      { status: httpStatus }
+    );
   }
 
   if (body.action === "release_late_fee") {
@@ -406,32 +491,47 @@ export async function POST(
       );
     }
 
-    // Compute exact remaining net USDC due using actual verified remaining escrow collateral
-    const verifiedRemainingEscrowUsdc =
-      typeof inv.verifiedDepositUsdc === "number"
-        ? Math.max(0, inv.verifiedDepositUsdc - (inv.lateFeeReleasedUsd ?? 0))
-        : undefined;
+    // Derive authorized payers strictly from server-side state (request body clientWallet is informational only)
+    const authorizedPayers = resolveAuthorizedPayers(inv);
+    if (authorizedPayers.size === 0) {
+      return NextResponse.json(
+        {
+          error:
+            "PAYER_AUTHORIZATION_REQUIRED: Client must accept invoice terms (or an authorized payer must be registered) before settlement verification.",
+        },
+        { status: 403 }
+      );
+    }
+
+    // Single shared integer base-unit accounting (no double-charged late fees!)
+    const { confirmedDepositBaseUnits, confirmedLateFeePaidBaseUnits } =
+      getConfirmedLedgerBaseUnits(inv);
     const val = computeInvoiceValuation({
       principalUsd: inv.principalUsd,
       dueDateIso: inv.dueDateIso,
       tiers: inv.tiers,
       goodFaithDepositPct: inv.goodFaithDepositPct,
       depositLocked: inv.depositLocked,
-      verifiedRemainingEscrowUsdc,
-      status: "pending",
+      confirmedDepositBaseUnits: inv.depositLocked ? confirmedDepositBaseUnits : 0,
+      confirmedLateFeePaidBaseUnits,
+      status: inv.status,
       liveFxRate: 1,
     });
 
-    const minBaseUnits = BigInt(Math.max(1, Math.floor(val.netDueUsd * 1e6 * 0.995)));
+    const minBaseUnits = BigInt(Math.max(1, Math.floor(val.netDueBaseUnits * 0.995)));
     const verified = await verifyOnChainUsdcPayment({
       txSig: body.txSig,
       invoiceId: inv.id,
       expectedRecipientWallet: inv.freelancerWallet,
       expectedMinBaseUnits: minBaseUnits,
-      expectedPayerWallet: body.clientWallet?.trim() || undefined,
+      authorizedPayers,
     });
     if (!verified.ok) {
-      return NextResponse.json({ error: verified.error }, { status: 400 });
+      const status = verified.error.includes("PAYER_AUTHORIZATION_REQUIRED") ||
+        verified.error.includes("Unauthorized payer")
+        ? 403
+        : 400;
+      return NextResponse.json({ error: verified.error }, { status });
     }
 
     const claim = await claimVerifiedReceiptSig(body.txSig, inv.id);
@@ -455,71 +555,87 @@ export async function POST(
       verifiedAtIso: new Date().toISOString(),
     };
 
-    // Release any locked USDC deposit from Escrow → Freelancer, NEVER silently swallowing failures!
-    let escrowSettlementTxSig: string | undefined;
-    let finalStatus: "settled" | "settlement_pending_escrow" = "settled";
-    let warning: string | undefined;
-
-    try {
-      const escrowBal = await getEscrowBalancesStrict(inv.escrowVault.publicKey);
-      if (escrowBal.usdc > 0.01) {
-        const attemptId = `settle-escrow-${inv.id}-${Date.now()}`;
-        const rel = await releaseEscrowDepositOnSettlement({
-          vault: inv.escrowVault,
-          freelancerWallet: inv.freelancerWallet,
-          invoiceId: inv.id,
-        });
-
-        await recordPayoutAttempt(inv.id, {
-          id: attemptId,
-          kind: "settlement_escrow_release",
-          status: rel.status,
-          txSig: rel.txSig,
-          blockhash: rel.blockhash,
-          lastValidBlockHeight: rel.lastValidBlockHeight,
-          amountUsdc: rel.releasedUsdc,
-          destinationWallet: inv.freelancerWallet,
-          createdAtIso: new Date().toISOString(),
-          updatedAtIso: new Date().toISOString(),
-          error: rel.error,
-        });
-
-        escrowSettlementTxSig = rel.txSig;
-        if (rel.status !== "confirmed") {
-          finalStatus = "settlement_pending_escrow";
-          warning =
-            rel.error ||
-            `Client payment verified, but escrow release (${rel.txSig.slice(0, 10)}...) is ${rel.status} and requires reconciliation.`;
-        }
-      }
-    } catch (err) {
-      finalStatus = "settlement_pending_escrow";
-      warning =
-        err instanceof Error
-          ? `Client payment verified, but escrow release failed (${err.message}). Marked settlement_pending_escrow for reconciliation.`
-          : "Client payment verified, but escrow release failed; marked settlement_pending_escrow.";
-    }
-
-    const updated = await settleInvoice(id, {
+    // Persist verified client settlement receipt first (status = settlement_pending_escrow until escrow check completes)
+    await settleInvoice(id, {
       txSig: body.txSig,
       tokenSymbol: "USDC",
       amountUsd: verified.amountUsdc,
       memoAttestation:
         body.memoAttestation ||
         `LateGuard|${inv.id}|SETTLED|$${verified.amountUsdc.toFixed(2)}_USDC`,
-      clientWallet: verified.payerWallet,
-      escrowSettlementTxSig,
       settlementReceipt,
-      status: finalStatus,
+      status: "settlement_pending_escrow",
     });
+
+    // Check remaining escrow balance strictly & release via shared recoverable payout flow
+    let escrowBal;
+    try {
+      escrowBal = await getEscrowBalancesStrict(inv.escrowVault.publicKey);
+    } catch (err) {
+      const pendingInv = await loadInvoiceFromCloud(id);
+      return NextResponse.json(
+        {
+          invoice: pendingInv ? toPublicInvoice(pendingInv, { includePrivateFields: true }) : null,
+          warning:
+            err instanceof Error
+              ? `Client payment verified, but escrow RPC read failed (${err.message}). Marked settlement_pending_escrow for scheduled reconciliation.`
+              : "Client payment verified, but escrow RPC read failed; marked settlement_pending_escrow.",
+        },
+        { status: 202 }
+      );
+    }
+
+    if (escrowBal.usdc <= 0.01) {
+      const finalized = await settleInvoice(id, {
+        txSig: body.txSig,
+        tokenSymbol: "USDC",
+        amountUsd: verified.amountUsdc,
+        memoAttestation:
+          body.memoAttestation ||
+          `LateGuard|${inv.id}|SETTLED|$${verified.amountUsdc.toFixed(2)}_USDC`,
+        settlementReceipt,
+        status: "settled",
+      });
+      return NextResponse.json({
+        invoice: finalized ? toPublicInvoice(finalized, { includePrivateFields: true }) : null,
+      });
+    }
+
+    const payoutRes = await executeRecoverableEscrowPayout({
+      invoiceId: inv.id,
+      operationId: `settle-escrow:${inv.id}`,
+      kind: "settlement_escrow_release",
+      chain: {
+        buildAndSign: (freshInv) =>
+          buildSignedSettlementReleaseTx({
+            vault: freshInv.escrowVault,
+            freelancerWallet: freshInv.freelancerWallet,
+            invoiceId: freshInv.id,
+          }),
+        broadcast: broadcastSignedEscrowTx,
+        confirm: (p) =>
+          confirmSubmittedEscrowTx({
+            txSig: p.txSig,
+            lastValidBlockHeight: p.lastValidBlockHeight,
+          }),
+      },
+    });
+
+    const refreshed = await loadInvoiceFromCloud(id);
+    if (payoutRes.status === "confirmed" || payoutRes.status === "already_applied") {
+      return NextResponse.json({
+        invoice: refreshed ? toPublicInvoice(refreshed, { includePrivateFields: true }) : null,
+        escrowSettlementTxSig: payoutRes.txSig,
+      });
+    }
 
     return NextResponse.json(
       {
-        invoice: updated ? toPublicInvoice(updated, { includePrivateFields: true }) : null,
-        escrowSettlementTxSig,
-        warning,
+        invoice: refreshed ? toPublicInvoice(refreshed, { includePrivateFields: true }) : null,
+        escrowSettlementTxSig: payoutRes.txSig,
+        warning: payoutRes.message,
       },
-      { status: finalStatus === "settled" ? 200 : 202 }
+      { status: 202 }
     );
   }
 
